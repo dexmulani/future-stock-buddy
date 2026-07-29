@@ -4,7 +4,7 @@ AI-powered Stock Market Prediction system with trend forecasting, analytics, and
                         
 ---
 
-## Features
+## Features                     
                                         
 - Stock Price Prediction
 - AI-based Buy/Sell Signals          
