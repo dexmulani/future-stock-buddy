@@ -352,6 +352,19 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
     d["atr14"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
     d["atr_pct"] = d["atr14"] / c * 100
 
+    # ---- expected movement range for tomorrow (v5)
+    # How much a stock will move (high-low span) is far more predictable
+    # than which direction. Candidates are scored on a validation year
+    # in main(); all use completed sessions only.
+    d["daily_range_pct"] = (h - l) / prev_c * 100
+    d["true_range_pct"] = tr / prev_c * 100
+    d["range_pred_atr"] = d["atr_pct"]
+    d["range_pred_tr20"] = d["true_range_pct"].rolling(20).mean()
+    d["range_pred_range20"] = d["daily_range_pct"].rolling(20).mean()
+    d["range_pred_blend"] = 0.5 * (d["range_pred_atr"]
+                                   + d["range_pred_range20"])
+    d["typical_move_pct"] = d["ret_1d"].abs().rolling(60).mean()
+
     d["dist_52w_high"] = (c / h.rolling(252).max() - 1) * 100
     d["dist_52w_low"] = (c / l.rolling(252).min() - 1) * 100
     sma20, sd20 = c.rolling(20).mean(), c.rolling(20).std()
@@ -569,6 +582,7 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
     d["label"] = (c.shift(-1) > c).astype(float)
     d.loc[d.index[-1], "label"] = np.nan
     d["next_ret_pct"] = (c.shift(-1) / c - 1) * 100
+    d["next_range_pct"] = d["daily_range_pct"].shift(-1)
     return d
 
 
@@ -793,6 +807,25 @@ def action_for(prob_up, expected_pct):
     if prob_up <= SELL_MAX_PROB and expected_pct <= SELL_MAX_EXPECTED:
         return "SELL"
     return "WAIT"
+
+
+# Expected movement range: candidate estimators of tomorrow's high-low
+# span (% of previous close). Chosen + calibrated on the validation
+# year in main(), scored on the unseen test year.
+RANGE_CANDIDATES = {
+    "atr": "range_pred_atr",
+    "true_range_20d": "range_pred_tr20",
+    "range_20d": "range_pred_range20",
+    "blend_atr_range20": "range_pred_blend",
+}
+
+
+def range_metrics(actual, pred):
+    actual = np.asarray(actual, float)
+    pred = np.asarray(pred, float)
+    mae = float(np.mean(np.abs(pred - actual)))
+    corr = float(np.corrcoef(pred, actual)[0, 1]) if np.std(pred) > 0 else 0.0
+    return mae, corr
 
 
 # ---------------------------------------------------------------- log
@@ -1172,7 +1205,8 @@ def main():
     frames = []
     for sym, d in data.items():
         cols = (["date"] + sorted(set(FEATURES_V1) | set(FEATURES_V2))
-                + ["label", "next_ret_pct"])
+                + ["label", "next_ret_pct", "next_range_pct"]
+                + list(RANGE_CANDIDATES.values()))
         f = d.dropna(subset=cols)[cols].copy()
         f["symbol"] = sym
         frames.append(f)
@@ -1302,6 +1336,50 @@ def main():
                   f"median {np.median(actual_test[mask]):+.3f}% "
                   f"up {(actual_test[mask] > 0).mean() * 100:.1f}%")
 
+    # ---- expected movement range: pick estimator on validation year,
+    # calibrate its scale there, score on the unseen test year.
+    y_range = allrows["next_range_pct"].to_numpy(float)
+    best_range_name, best_range_scale, best_range_val_mae = None, 1.0, None
+    for name, col in RANGE_CANDIDATES.items():
+        pred_all = allrows[col].to_numpy(float)
+        scale = float(np.mean(y_range[val]) / np.mean(pred_all[val]))
+        mae_val, corr_val = range_metrics(y_range[val], pred_all[val] * scale)
+        print(f"  range {name}: validation MAE {mae_val:.3f}% "
+              f"correlation {corr_val:.3f} scale {scale:.3f}")
+        if best_range_val_mae is None or mae_val < best_range_val_mae:
+            best_range_name, best_range_scale = name, scale
+            best_range_val_mae = mae_val
+    range_col = RANGE_CANDIDATES[best_range_name]
+    range_pred_test = allrows[range_col].to_numpy(float)[~tr] * best_range_scale
+    range_mae, range_corr = range_metrics(y_range[~tr], range_pred_test)
+    range_naive_mae = float(np.mean(np.abs(
+        y_range[~tr] - np.mean(y_range[tr]))))
+    # Band = expected price +/- half the expected range; how often did
+    # the actual close land inside it on the test year? (exp_test is the
+    # expected % change; actual close % is y_ret.)
+    band_half = range_pred_test / 2
+    band_coverage = float(np.mean(
+        np.abs(np.clip(y_ret[~tr], -10, 10) - exp_test) <= band_half) * 100)
+    range_m = {
+        "method": best_range_name,
+        "calibration_scale": round(best_range_scale, 3),
+        "mae_pct": round(range_mae, 3),
+        "naive_mae_pct": round(range_naive_mae, 3),
+        "correlation": round(range_corr, 3),
+        "band_close_coverage_pct": round(band_coverage, 1),
+        "mean_actual_range_pct": round(float(np.mean(y_range[~tr])), 2),
+        "note": ("Expected range = predicted high-low span for the day "
+                 "as % of previous close. Estimator chosen and scaled "
+                 "on a validation year; MAE/correlation/coverage are "
+                 "from the unseen test year. Band is expected price "
+                 "+/- half the expected range."),
+    }
+    print(f"Expected range ({best_range_name}, scale "
+          f"{best_range_scale:.3f}): test MAE {range_mae:.3f}% vs naive "
+          f"{range_naive_mae:.3f}% | correlation {range_corr:.3f} | "
+          f"close inside band {band_coverage:.1f}% | mean actual range "
+          f"{np.mean(y_range[~tr]):.2f}%")
+
     # ---- final models: retrain on everything completed
     model = Logistic().fit(X, y, l2=best_l2 if shipped == "v2" else 0.005)
     ridge = Ridge().fit(X, y_ret, alpha=best_alpha)
@@ -1347,6 +1425,11 @@ def main():
             current_price = intraday_price.get(sym, partial_close.get(sym))
         already_moved = (round((current_price / prev_close - 1) * 100, 2)
                          if current_price else None)
+        # Expected movement range today + price band around the
+        # expected price (half the range each side).
+        expected_range_pct = float(last[range_col]) * best_range_scale
+        expected_price = prev_close * (1 + expected_pct / 100)
+        band_half_rs = prev_close * expected_range_pct / 200
 
         contrib = model.contributions(x)
         order = np.argsort(-np.abs(contrib))[:3]
@@ -1390,13 +1473,17 @@ def main():
             "already_moved_pct": already_moved,
             "expected_change_pct": round(expected_pct, 2),
             "expected_price": round(prev_close * (1 + expected_pct / 100), 2),
+            "expected_range_pct": round(expected_range_pct, 2),
+            "expected_low_price": round(expected_price - band_half_rs, 2),
+            "expected_high_price": round(expected_price + band_half_rs, 2),
+            "typical_move_pct": _round_or_none(last["typical_move_pct"], 2),
             "action": action,
             "prob_up": prob_up,
             "prob_down": round(100 - prob_up, 1),
             "signal": signal,
-            "expected_move_pct": round(float(last["atr_pct"]) * 0.8, 2),
+            "expected_move_pct": _round_or_none(last["typical_move_pct"], 2),
             "expected_move_rs": round(
-                float(last["close"]) * float(last["atr_pct"]) * 0.8 / 100, 2),
+                prev_close * float(last["typical_move_pct"]) / 100, 2),
             "plain_reason": plain_reason,
             "returns": {"1w": ret(5), "1m": ret(21), "3m": ret(63), "1y": ret(252)},
             "rsi": round(float(last["rsi14"]), 1),
@@ -1469,7 +1556,7 @@ def main():
         "prices_as_of": (datetime.now(IST).strftime("%I:%M %p IST")
                          if market_open and intraday_price else None),
         "model": {
-            "version": "v4",
+            "version": "v5",
             "type": (f"Logistic regression (chance up) + ridge regression "
                      f"(expected % change), from scratch with numpy, on "
                      f"{len(features)} candlestick-pattern, chart-structure, "
@@ -1514,6 +1601,7 @@ def main():
                          "calibration scale chosen on a validation year. "
                          "MAE is the average miss on the unseen test year."),
             },
+            "expected_range": range_m,
             "self_learning": ("Every trading day the model scores its previous "
                               "predictions against actual prices, retrains on all "
                               "completed data, and publishes fresh expected "
