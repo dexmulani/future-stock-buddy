@@ -1,0 +1,72 @@
+name: Daily self-learning model + deploy
+
+# The model learns every trading day:
+#  - 03:15 UTC (8:45am IST, pre-market): score past predictions, retrain,
+#    publish today's probabilities.
+#  - 10:45 UTC (4:15pm IST, after close): score today's outcome, retrain
+#    including today's data, publish fresh probabilities for tomorrow.
+# Then the site is rebuilt and deployed to GitHub Pages.
+
+on:
+  schedule:
+    - cron: "15 3 * * 1-5"
+    - cron: "45 10 * * 1-5"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  learn-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Score yesterday, retrain model, publish predictions
+        run: |
+          pip install --quiet numpy pandas
+          python3 ml/train.py
+
+      - name: Commit updated track record + market data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ml/predictions_log.csv public/data/market.json
+          if git diff --cached --quiet; then
+            echo "No data changes to commit."
+          else
+            git commit -m "Model update: scored predictions, retrained, fresh probabilities [skip ci]"
+            git push
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Build site
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - id: deployment
+        uses: actions/deploy-pages@v4
