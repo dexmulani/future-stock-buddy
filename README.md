@@ -4,9 +4,10 @@
 
 A self-learning machine-learning model that scans **50 liquid NSE stocks** every
 trading day and shows each stock's **probability of closing higher next trading
-day** (e.g. 53.5% up / 46.5% down), with plain-English reasons, detected
-chart patterns, performance history (1 week → 1 year), candlestick charts,
-a market heatmap, stock comparison, and search.
+day** (e.g. 54% up / 46% down), explained in one plain sentence per stock.
+The site is deliberately **minimalist**: today's best chances, a live
+**paper-trading** test with fake money, and a simple searchable list of all
+50 stocks. Technical detail hides behind an "Advanced details" toggle.
 
 Built by **Devesh Mulani** — B.E. Artificial Intelligence & Data Science.
 
@@ -27,7 +28,8 @@ Twice every trading day, a GitHub Actions workflow runs `ml/train.py`, which:
    track record (hit/miss, actual % move).
 3. **Retrains from scratch on all data including the newest trading day** —
    so each day's market outcome becomes part of what the model has learned.
-4. **Publishes fresh probabilities** for all 50 stocks to
+4. **Settles yesterday's paper trade and picks today's** (see below).
+5. **Publishes fresh probabilities** for all 50 stocks to
    `public/data/market.json`, rebuilds the site, and deploys it to GitHub Pages.
 
 Schedule: **8:45am IST** (pre-market predictions) and **4:15pm IST**
@@ -86,25 +88,49 @@ A small edge, honestly measured — that is what real daily-direction prediction
 looks like. Anyone claiming 80–90% accuracy on this task is leaking future
 data. The live track record on the site updates as predictions get scored.
 
+## 💸 Paper trading — fake money, real test
+
+Accuracy percentages are abstract, so the model also **paper-trades** itself
+in public, with rules fixed in code (`ml/train.py`):
+
+- Starts with **₹50,000 of fake money**. No real trades, ever.
+- Every trading day it buys the **one stock with the highest chance of going
+  up** — only if that chance is **53% or more**, otherwise it **sits out**.
+- It invests **20% of the current balance**, buys at the day's **open**,
+  sells at the day's **close**, and deducts **0.05% round-trip costs**.
+- Balance, profit/loss, win rate, balance chart and every trade are shown on
+  the site and update after each market close. Decisions are keyed by date,
+  so re-runs can never duplicate a trade, and a trade is never settled on a
+  half-formed candle (weekends/holidays simply roll to the next trading day).
+- State is stored inside `public/data/market.json` (the file the daily
+  workflow already commits), so the record survives every automated run.
+
+**Honest replay:** running the exact same rules over the walk-forward test
+year (out-of-sample probabilities only) gave **183 trades, 50.3% wins,
+−₹990** on ₹50,000. That is the truth about a ~52%-accurate daily model with
+costs — the live paper record on the site is the real, ongoing test, shown
+separately from the replay.
+
+
 ## 🖥️ The website
 
-React + TypeScript + Tailwind + Recharts, deployed on GitHub Pages:
+React + TypeScript + Tailwind, deployed on GitHub Pages. Designed to be
+understood in 10 seconds, in plain words:
 
-- **Market heatmap** — all 50 stocks as green/red tiles by probability,
-  click any tile to inspect it
-- **Top picks today** — highest probability-up stocks with animated up/down
-  bars and pattern badges
-- **Search + filters** — press `/` to search; filter Bullish / Bearish /
-  Pattern detected / Top movers
-- **Stock detail** — 60-day candlestick chart with hover crosshair and
-  SMA20/SMA50 toggles, probability gauge, pattern badges with explanations,
-  pattern-score meter, indicator panel (RSI, Stochastic, ADX, MFI…),
-  1w/1m/3m/1y returns, model reasons
-- **Compare mode** — two stocks side by side with a normalized price overlay
-- **"What the model learned"** — feature-importance bars and v1 vs v2
-  validation, shown openly
-- **Market status + accuracy badges** — NSE open/closed pill, backtest
-  accuracy and live track record, up front
+- **Today's best chances** — top 5 stocks as big cards: one big "% chance
+  up" number, a simple bar, and one plain sentence explaining why
+  (e.g. *"It closed near the day's lowest price — stocks often bounce back
+  after this"*)
+- **Paper trading** — live fake-money balance, profit/loss, win rate,
+  balance chart and recent trades (rules above)
+- **All 50 stocks** — one clean searchable list with sparklines and
+  "Likely up / Likely down" filters
+- **Stock detail** (tap any stock) — big up/down chance, candlestick chart,
+  last week/month/year performance, patterns explained in plain words,
+  and the usual daily move in rupees
+- **Honesty up front** — backtest accuracy in one line; everything technical
+  (indicators, feature weights, validation) is behind a collapsed
+  "Advanced details" toggle
 
 ## ▶️ Run it yourself
 
@@ -120,7 +146,7 @@ npm run dev
 
 ## 🛠️ Tech stack
 
-Python (NumPy, pandas) · React · TypeScript · Vite · Tailwind CSS · Recharts ·
+Python (NumPy, pandas) · React · TypeScript · Vite · Tailwind CSS ·
 GitHub Actions (daily training + deployment) · GitHub Pages
 
 ## 👤 Author
