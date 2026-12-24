@@ -3,19 +3,43 @@
 Stock Pulse (Future Stock Buddy) — self-learning next-day direction model.
 
 What it does, every run:
-  1. Fetches 5 years of daily OHLCV for 50 liquid NSE stocks (Yahoo Finance).
+  1. Fetches 5 years of daily OHLCV for 50 liquid NSE stocks + NIFTY (^NSEI)
+     from Yahoo Finance.
   2. Scores yesterday's predictions against what actually happened
      (ml/predictions_log.csv — the model's public track record).
   3. Retrains a logistic-regression model on ALL data including the newest
      trading day, so the model literally learns from each day's outcome.
-  4. Publishes today's up/down probabilities for every stock to
-     public/data/market.json for the website.
+  4. Publishes today's up/down probabilities, detected candlestick/chart
+     patterns, last-60-session candles and key indicators for every stock
+     to public/data/market.json for the website.
+
+v2 features (60): the v1 core plus candlestick patterns (engulfing, hammer/
+shooting star, morning/evening star, harami, piercing line/dark cloud,
+three soldiers/crows, marubozu, shadows), chart structure (HH/HL, double
+top/bottom proximity, 20d breakout/breakdown, support/resistance position,
+flags, triangle compression, NR7, gaps, trendline slope, Donchian/Fibonacci
+position, pivot distance), indicators (Stochastic, CCI, ADX/DI, OBV slope,
+MFI, ROC10, Ichimoku, Supertrend, Parabolic SAR, Bollinger, Keltner, ATR
+regime, volatility percentile) and market context (relative strength vs
+NIFTY, beta, correlation, cross-sectional rank, day-of-week, distance from
+52w low, volume climax, up/down volume). Every feature is causal: it uses
+only data up to and including today; the label is tomorrow's close vs today.
+Exact duplicates are not double-counted as features (Williams %R is
+Stochastic %K - 100; ROC20 is ret_20d; rel_ret1 = ret_1d - mkt_ret1) —
+Williams %R is still published per stock for display, as are doji and
+inside/outside bars, which are detected for display/pattern score.
 
 Honesty notes:
   - Walk-forward validation (train ~4y, test last ~1y, never seen in
-    training) is reported in the JSON and on the site. Expect ~50-53%
-    accuracy (vs ~48% for always guessing 'up' in the test year). Daily stock direction is mostly noise; anyone claiming
-    80%+ is leaking data or lying.
+    training) is reported in the JSON and on the site, for BOTH the v1
+    16-feature model and the v2 60-feature model on identical rows/split.
+    v2's L2 strength is chosen on the last year of the TRAIN period only,
+    never on the test year. If v2 is worse than v1 on test accuracy by
+    >0.3pp and also worse on confident (prob>=55%) accuracy, the live
+    model stays on the v1 feature set (patterns are still published).
+  - Expect ~50-53% accuracy (vs ~48% for always guessing 'up' in the test
+    year). Daily stock direction is mostly noise; anyone claiming 80%+
+    is leaking data or lying.
   - Educational project by Devesh Mulani. Not financial advice.
     No trades are placed by this code, ever.
 
@@ -75,14 +99,45 @@ NAMES = {
     "M&M": "Mahindra & Mahindra",
 }
 
-FEATURES = [
+# v1 feature set (kept for the head-to-head validation and as fallback).
+FEATURES_V1 = [
     "ret_1d", "ret_5d", "ret_20d", "rsi14", "macd_hist_pct",
     "vs_sma20", "vs_sma50", "vs_sma200", "ema_gap", "vol_ratio",
     "atr_pct", "dist_52w_high", "zscore20", "range_pos",
     "mkt_ret1", "rel_ret1",
 ]
 
-# Plain-English explanation when a feature pushes probability UP / DOWN.
+# v2 feature set, grouped. Signed pattern features are +bullish / -bearish.
+FEATURE_GROUPS_V2 = {
+    "core": [f for f in FEATURES_V1 if f != "rel_ret1"],  # = ret_1d - mkt_ret1
+    "candlestick": [
+        "engulfing", "hammer_shooting", "star_pattern", "harami",
+        "piercing_darkcloud", "three_soldiers_crows", "marubozu_score",
+        "shadow_asym",
+    ],
+    "chart_structure": [
+        "hh_hl_score", "double_top_bottom", "breakout20", "sr_position",
+        "flag_score", "triangle_compression", "nr7", "gap_pct",
+        "trendline_slope20", "donchian_pos", "fib_pos60", "pivot_dist",
+    ],
+    "indicators": [
+        "stoch_k", "stoch_kd_diff", "cci20", "adx14", "di_diff",
+        "obv_slope", "mfi14", "roc10", "ichimoku_tk_gap",
+        "price_vs_cloud", "supertrend_dir", "sar_pos", "bb_bandwidth",
+        "bb_pct_b", "keltner_pos", "atr_regime", "vol_percentile",
+    ],
+    "market_context": [
+        "rs_nifty_20", "beta60", "corr60", "xs_rank_ret20", "dow_scaled",
+        "dist_52w_low", "vol_zscore", "updown_vol_ratio10",
+    ],
+}
+FEATURES_V2 = [f for group in FEATURE_GROUPS_V2.values() for f in group]
+assert len(FEATURES_V2) == len(set(FEATURES_V2)) == 60, len(FEATURES_V2)
+
+# Plain-English description of a feature's actual state: high value / low
+# value. (Not contribution direction — several weights are negative, i.e.
+# mean-reverting, so phrasing by contribution would state the opposite of
+# what the chart actually shows.)
 REASONS = {
     "ret_1d": ("rose yesterday (momentum)", "fell yesterday (weak momentum)"),
     "ret_5d": ("strong last week", "weak last week"),
@@ -101,12 +156,71 @@ REASONS = {
     "range_pos": ("closed near the day's high", "closed near the day's low"),
     "mkt_ret1": ("whole market rose yesterday", "whole market fell yesterday"),
     "rel_ret1": ("beat the market yesterday", "lagged the market yesterday"),
+    "engulfing": ("bullish engulfing candle", "bearish engulfing candle"),
+    "hammer_shooting": ("hammer candle — buyers rejected lower prices",
+                        "shooting star — sellers rejected higher prices"),
+    "star_pattern": ("morning star reversal pattern", "evening star reversal pattern"),
+    "harami": ("bullish harami — selling pausing", "bearish harami — buying pausing"),
+    "piercing_darkcloud": ("piercing line candle", "dark cloud cover candle"),
+    "three_soldiers_crows": ("three white soldiers — steady buying",
+                             "three black crows — steady selling"),
+    "marubozu_score": ("strong bullish candle body", "strong bearish candle body"),
+    "shadow_asym": ("long lower shadow — dip bought", "long upper shadow — rally sold"),
+    "hh_hl_score": ("higher highs and higher lows", "lower highs and lower lows"),
+    "double_top_bottom": ("near a double bottom support", "near a double top resistance"),
+    "breakout20": ("broke above its 20-day high", "broke below its 20-day low"),
+    "sr_position": ("closer to resistance than support",
+                    "closer to support than resistance"),
+    "flag_score": ("bull flag after a sharp rise", "bear flag after a sharp fall"),
+    "triangle_compression": ("tight triangle compression — move brewing",
+                             "wide, loose price range"),
+    "nr7": ("NR7 tight range — breakout setup", "normal daily range, no NR7 squeeze"),
+    "gap_pct": ("gapped up at the open", "gapped down at the open"),
+    "trendline_slope20": ("20-day trendline sloping up", "20-day trendline sloping down"),
+    "donchian_pos": ("near top of its 20-day range", "near bottom of its 20-day range"),
+    "fib_pos60": ("high in its 60-day swing range", "low in its 60-day swing range"),
+    "pivot_dist": ("above the classic pivot level", "below the classic pivot level"),
+    "stoch_k": ("Stochastic strong", "Stochastic weak/oversold"),
+    "stoch_kd_diff": ("Stochastic %K above %D (turning up)",
+                      "Stochastic %K below %D (turning down)"),
+    "cci20": ("CCI strong — momentum up", "CCI weak — momentum down"),
+    "adx14": ("strong trend (high ADX)", "weak/no trend (low ADX)"),
+    "di_diff": ("+DI above -DI — buyers in control", "-DI above +DI — sellers in control"),
+    "obv_slope": ("on-balance volume rising — accumulation",
+                  "on-balance volume falling — distribution"),
+    "mfi14": ("money flow strong", "money flow weak"),
+    "roc10": ("strong 10-day rate of change", "weak 10-day rate of change"),
+    "ichimoku_tk_gap": ("Ichimoku tenkan above kijun", "Ichimoku tenkan below kijun"),
+    "price_vs_cloud": ("above the Ichimoku cloud", "below the Ichimoku cloud"),
+    "supertrend_dir": ("Supertrend pointing up", "Supertrend pointing down"),
+    "sar_pos": ("above Parabolic SAR", "below Parabolic SAR"),
+    "bb_bandwidth": ("Bollinger bands expanding — volatility rising",
+                     "Bollinger bands squeezing — volatility low"),
+    "bb_pct_b": ("near upper Bollinger band", "near lower Bollinger band"),
+    "keltner_pos": ("high in its Keltner channel", "low in its Keltner channel"),
+    "atr_regime": ("volatility above its 60-day norm", "volatility below its 60-day norm"),
+    "vol_percentile": ("volatility high vs the past year",
+                       "volatility low vs the past year"),
+    "rs_nifty_20": ("beating NIFTY over the last month", "lagging NIFTY over the last month"),
+    "beta60": ("high beta — moves more than the market",
+               "low beta — moves less than the market"),
+    "corr60": ("moving closely with NIFTY", "moving independently of NIFTY"),
+    "xs_rank_ret20": ("among the strongest stocks this month",
+                      "among the weakest stocks this month"),
+    "dow_scaled": ("later in the trading week", "early in the trading week"),
+    "dist_52w_low": ("well above its 52-week low", "near its 52-week low"),
+    "vol_zscore": ("volume climax — unusual activity", "unusually quiet volume"),
+    "updown_vol_ratio10": ("more volume on up days than down days",
+                           "more volume on down days than up days"),
 }
+assert set(FEATURES_V2) <= set(REASONS)
 
 
 # ---------------------------------------------------------------- data
 def fetch(symbol: str) -> pd.DataFrame:
-    sym = urllib.parse.quote(f"{symbol}.NS", safe="")
+    """Daily OHLCV from Yahoo. Index symbols (^NSEI) are used as-is."""
+    raw = symbol if symbol.startswith("^") else f"{symbol}.NS"
+    sym = urllib.parse.quote(raw, safe="")
     url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
            f"?range=5y&interval=1d&includePrePost=false")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -125,9 +239,58 @@ def fetch(symbol: str) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+def _supertrend_dir(h, l, c, atr, mult=3.0):
+    """Supertrend (10,3) direction: +1 uptrend, -1 downtrend. Causal loop."""
+    hl2 = (h + l) / 2.0
+    bu, bl = hl2 + mult * atr, hl2 - mult * atr
+    n = len(c)
+    fu, fl, out = np.empty(n), np.empty(n), np.ones(n)
+    fu[0], fl[0] = bu[0], bl[0]
+    up = True
+    for i in range(1, n):
+        fu[i] = bu[i] if (bu[i] < fu[i - 1] or c[i - 1] > fu[i - 1]) else fu[i - 1]
+        fl[i] = bl[i] if (bl[i] > fl[i - 1] or c[i - 1] < fl[i - 1]) else fl[i - 1]
+        if up and c[i] < fl[i]:
+            up = False
+        elif not up and c[i] > fu[i]:
+            up = True
+        out[i] = 1.0 if up else -1.0
+    return out
+
+
+def _parabolic_sar(h, l):
+    """Standard Wilder Parabolic SAR (0.02 step, 0.20 max). Causal loop."""
+    n = len(h)
+    sar = np.empty(n)
+    up, af, ep = True, 0.02, h[0]
+    sar[0] = l[0]
+    for i in range(1, n):
+        s = sar[i - 1] + af * (ep - sar[i - 1])
+        if up:
+            s = min(s, l[i - 1], l[i - 2] if i >= 2 else l[i - 1])
+            if l[i] < s:
+                up, s, ep, af = False, ep, l[i], 0.02
+            elif h[i] > ep:
+                ep, af = h[i], min(af + 0.02, 0.20)
+        else:
+            s = max(s, h[i - 1], h[i - 2] if i >= 2 else h[i - 1])
+            if h[i] > s:
+                up, s, ep, af = True, ep, h[i], 0.02
+            elif l[i] < ep:
+                ep, af = l[i], min(af + 0.02, 0.20)
+        sar[i] = s
+    return sar
+
+
 def add_features(df: pd.DataFrame) -> pd.DataFrame:
+    """All per-stock causal features. Market-context features that need the
+    whole universe / NIFTY are added later in add_market_context()."""
     d = df.copy()
-    c, h, l, v = d["close"], d["high"], d["low"], d["volume"].fillna(0)
+    o, c, h, l = d["open"], d["close"], d["high"], d["low"]
+    v = d["volume"].fillna(0)
+    prev_c = c.shift(1)
+
+    # ---- v1 core
     d["ret_1d"] = c.pct_change(1) * 100
     d["ret_5d"] = c.pct_change(5) * 100
     d["ret_20d"] = c.pct_change(20) * 100
@@ -148,22 +311,321 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
                     / c.ewm(span=21, adjust=False).mean() - 1) * 100
     d["vol_ratio"] = v / v.rolling(20).mean()
 
-    prev_c = c.shift(1)
     tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
     d["atr14"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
     d["atr_pct"] = d["atr14"] / c * 100
 
     d["dist_52w_high"] = (c / h.rolling(252).max() - 1) * 100
+    d["dist_52w_low"] = (c / l.rolling(252).min() - 1) * 100
     sma20, sd20 = c.rolling(20).mean(), c.rolling(20).std()
     d["zscore20"] = (c - sma20) / sd20
-    d["range_pos"] = (c - l) / (h - l).replace(0, np.nan)
-
+    rng = (h - l).replace(0, np.nan)
+    d["range_pos"] = (c - l) / rng
+    d["sma20"] = sma20
     d["sma50"] = c.rolling(50).mean()
     d["sma200"] = c.rolling(200).mean()
+
+    # ---- candlestick patterns (signed: +bullish / -bearish)
+    body = (c - o).abs()
+    upper = h - pd.concat([o, c], axis=1).max(axis=1)
+    lower = pd.concat([o, c], axis=1).min(axis=1) - l
+    body_pct = body / rng
+    bull, bear = c > o, c < o
+    o1, c1, body1 = o.shift(1), c.shift(1), body.shift(1)
+    bull1, bear1 = bull.shift(1, fill_value=False), bear.shift(1, fill_value=False)
+
+    bull_engulf = bear1 & bull & (c >= o1) & (o <= c1) & (body > body1)
+    bear_engulf = bull1 & bear & (c <= o1) & (o >= c1) & (body > body1)
+    d["pat_bull_engulfing"], d["pat_bear_engulfing"] = bull_engulf, bear_engulf
+    d["engulfing"] = (bull_engulf.astype(float) - bear_engulf.astype(float)) \
+        * (0.5 + body_pct.fillna(0) / 2)
+
+    small_body = body_pct <= 0.4
+    hammer = small_body & (lower >= 2 * body) & (upper <= body.clip(lower=rng * 0.1)) \
+        & ((d["ret_5d"] < 0) | (c < sma20))
+    shooting = small_body & (upper >= 2 * body) & (lower <= body.clip(lower=rng * 0.1)) \
+        & ((d["ret_5d"] > 0) | (c > sma20))
+    d["pat_hammer"], d["pat_shooting_star"] = hammer, shooting
+    d["hammer_shooting"] = np.where(hammer, lower / rng,
+                                    np.where(shooting, -upper / rng, 0.0))
+
+    d["pat_doji"] = body_pct <= 0.1
+
+    o2, c2, body2 = o.shift(2), c.shift(2), body.shift(2)
+    mid2 = (o2 + c2) / 2
+    small_mid = body1 <= 0.4 * body2
+    morning = (c2 < o2) & (body2 / rng.shift(2) > 0.5) & small_mid \
+        & (pd.concat([o1, c1], axis=1).max(axis=1) <= c2 * 1.005) \
+        & bull & (c > mid2)
+    evening = (c2 > o2) & (body2 / rng.shift(2) > 0.5) & small_mid \
+        & (pd.concat([o1, c1], axis=1).min(axis=1) >= c2 * 0.995) \
+        & bear & (c < mid2)
+    d["pat_morning_star"], d["pat_evening_star"] = morning, evening
+    d["star_pattern"] = morning.astype(float) - evening.astype(float)
+
+    inside_body = (pd.concat([o, c], axis=1).max(axis=1)
+                   <= pd.concat([o1, c1], axis=1).max(axis=1)) \
+        & (pd.concat([o, c], axis=1).min(axis=1)
+           >= pd.concat([o1, c1], axis=1).min(axis=1)) \
+        & (body <= 0.7 * body1)
+    bull_harami = bear1 & bull & inside_body
+    bear_harami = bull1 & bear & inside_body
+    d["pat_bull_harami"], d["pat_bear_harami"] = bull_harami, bear_harami
+    d["harami"] = bull_harami.astype(float) - bear_harami.astype(float)
+
+    mid1 = (o1 + c1) / 2
+    piercing = bear1 & bull & (o < c1) & (c > mid1) & (c < o1)
+    dark_cloud = bull1 & bear & (o > c1) & (c < mid1) & (c > o1)
+    d["pat_piercing"], d["pat_dark_cloud"] = piercing, dark_cloud
+    d["piercing_darkcloud"] = piercing.astype(float) - dark_cloud.astype(float)
+
+    step_up = bull & (c > c1) & (o > o1) & (o < c1) & (upper <= 0.6 * body)
+    step_dn = bear & (c < c1) & (o < o1) & (o > c1) & (lower <= 0.6 * body)
+    soldiers = step_up & step_up.shift(1, fill_value=False) \
+        & bull.shift(2, fill_value=False)
+    crows = step_dn & step_dn.shift(1, fill_value=False) \
+        & bear.shift(2, fill_value=False)
+    d["pat_soldiers"], d["pat_crows"] = soldiers, crows
+    d["three_soldiers_crows"] = soldiers.astype(float) - crows.astype(float)
+
+    d["marubozu_score"] = (c - o) / rng
+    d["pat_marubozu_bull"] = d["marubozu_score"] >= 0.9
+    d["pat_marubozu_bear"] = d["marubozu_score"] <= -0.9
+    d["shadow_asym"] = (lower - upper) / rng
+    d["pat_inside_bar"] = (h < h.shift(1)) & (l > l.shift(1))
+    d["pat_outside_bar"] = (h > h.shift(1)) & (l < l.shift(1))
+
+    # ---- chart structure
+    recent_h, prior_h = h.rolling(5).max(), h.rolling(5).max().shift(5)
+    recent_l, prior_l = l.rolling(5).min(), l.rolling(5).min().shift(5)
+    d["hh_hl_score"] = (((recent_h > prior_h).astype(float)
+                         - (recent_h < prior_h).astype(float))
+                        + ((recent_l > prior_l).astype(float)
+                           - (recent_l < prior_l).astype(float))) / 2
+
+    # Double top/bottom proximity (approx): recent 10d extreme vs the prior
+    # 50d extreme (excluding the last 10d); proximity decays with distance.
+    prior_hi60 = h.shift(10).rolling(50).max()
+    prior_lo60 = l.shift(10).rolling(50).min()
+    recent_hi10, recent_lo10 = h.rolling(10).max(), l.rolling(10).min()
+    top_prox = np.exp(-(recent_hi10 - prior_hi60).abs() / c * 100)
+    bot_prox = np.exp(-(recent_lo10 - prior_lo60).abs() / c * 100)
+    d["double_top_bottom"] = bot_prox - top_prox
+    d["pat_double_bottom"] = (bot_prox > 0.6) & (recent_lo10 >= prior_lo60 * 0.995) \
+        & (c > recent_lo10 * 1.01) & (d["ret_1d"] > 0)
+    d["pat_double_top"] = (top_prox > 0.6) & (recent_hi10 <= prior_hi60 * 1.005) \
+        & (c < recent_hi10 * 0.99) & (d["ret_1d"] < 0)
+
+    prior_h20 = h.shift(1).rolling(20).max()   # prior days only, excl. today
+    prior_l20 = l.shift(1).rolling(20).min()
+    d["breakout20"] = np.where(c > prior_h20, (c - prior_h20) / c * 100,
+                               np.where(c < prior_l20, (c - prior_l20) / c * 100, 0.0))
+    d["breakout20"] = d["breakout20"].clip(-5, 5)
+    d["pat_breakout"] = c > prior_h20
+    d["pat_breakdown"] = c < prior_l20
+
+    # Last confirmed swing support/resistance. A pivot at day i (extreme of
+    # the 11d window around it) is only known 5 days later, hence shift(5):
+    # at day t only pivots confirmed by t are used — no lookahead.
+    piv_h = h == h.rolling(11, center=True).max()
+    piv_l = l == l.rolling(11, center=True).min()
+    res_level = h.where(piv_h).shift(5).ffill()
+    sup_level = l.where(piv_l).shift(5).ffill()
+    span = res_level - sup_level
+    d["sr_position"] = np.where(span > 0, (c - sup_level) / span, 0.5)
+    d["sr_position"] = d["sr_position"].clip(-1, 2)
+
+    move_before = c.shift(5) / c.shift(15) - 1        # sharp move, then pause
+    consol = (h.rolling(5).max() - l.rolling(5).min()) / c
+    d["flag_score"] = np.where((move_before.abs() > 0.05) & (consol < 0.04),
+                               np.sign(move_before) * (0.04 - consol) * 25, 0.0)
+    d["pat_bull_flag"] = d["flag_score"] > 0
+    d["pat_bear_flag"] = d["flag_score"] < 0
+
+    range10 = (h.rolling(10).max() - l.rolling(10).min()) / c
+    range30 = (h.rolling(30).max() - l.rolling(30).min()) / c
+    d["triangle_compression"] = 1 - range10 / range30.replace(0, np.nan)
+    d["pat_triangle"] = (range10 / range30.replace(0, np.nan)) < 0.45
+
+    d["nr7"] = ((h - l) == (h - l).rolling(7).min()).astype(float)
+    d["gap_pct"] = (o / prev_c - 1) * 100
+
+    t_idx = pd.Series(np.arange(len(d), dtype=float), index=d.index)
+    n20 = 20.0
+    sum_t, sum_t2 = t_idx.rolling(20).sum(), (t_idx ** 2).rolling(20).sum()
+    sum_c, sum_tc = c.rolling(20).sum(), (c * t_idx).rolling(20).sum()
+    slope = (n20 * sum_tc - sum_t * sum_c) / (n20 * sum_t2 - sum_t ** 2)
+    d["trendline_slope20"] = slope / c * 100
+
+    hh20, ll20 = h.rolling(20).max(), l.rolling(20).min()
+    d["donchian_pos"] = (c - ll20) / (hh20 - ll20).replace(0, np.nan)
+    hh60, ll60 = h.rolling(60).max(), l.rolling(60).min()
+    d["fib_pos60"] = (c - ll60) / (hh60 - ll60).replace(0, np.nan)
+    pivot = (h.shift(1) + l.shift(1) + prev_c) / 3   # classic pivot, prior day
+    d["pivot_dist"] = (c - pivot) / c * 100
+
+    # ---- indicators
+    ll14, hh14 = l.rolling(14).min(), h.rolling(14).max()
+    d["stoch_k"] = (c - ll14) / (hh14 - ll14).replace(0, np.nan) * 100
+    d["stoch_kd_diff"] = d["stoch_k"] - d["stoch_k"].rolling(3).mean()
+    d["williams_r"] = -100 * (hh14 - c) / (hh14 - ll14).replace(0, np.nan)
+
+    tp = (h + l + c) / 3
+    tp_sma20 = tp.rolling(20).mean()
+    tp_mad = tp.rolling(20).apply(lambda x: np.mean(np.abs(x - x.mean())), raw=True)
+    d["cci20"] = (tp - tp_sma20) / (0.015 * tp_mad.replace(0, np.nan))
+
+    up_move, dn_move = h.diff(), -l.diff()
+    plus_dm = pd.Series(np.where((up_move > dn_move) & (up_move > 0), up_move, 0.0),
+                        index=d.index)
+    minus_dm = pd.Series(np.where((dn_move > up_move) & (dn_move > 0), dn_move, 0.0),
+                         index=d.index)
+    plus_di = 100 * plus_dm.ewm(alpha=1 / 14, adjust=False).mean() / d["atr14"]
+    minus_di = 100 * minus_dm.ewm(alpha=1 / 14, adjust=False).mean() / d["atr14"]
+    d["di_diff"] = plus_di - minus_di
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    d["adx14"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
+
+    obv = (np.sign(c.diff()).fillna(0) * v).cumsum()
+    d["obv_slope"] = ((obv - obv.shift(10))
+                      / (v.rolling(20).mean() * 10).replace(0, np.nan)).clip(-2, 2)
+
+    mf = tp * v
+    pos_mf = mf.where(tp.diff() > 0, 0.0).rolling(14).sum()
+    neg_mf = mf.where(tp.diff() < 0, 0.0).rolling(14).sum()
+    d["mfi14"] = np.where(neg_mf > 0, 100 - 100 / (1 + pos_mf / neg_mf), 100.0)
+    d.loc[d.index[:14], "mfi14"] = np.nan
+
+    d["roc10"] = c.pct_change(10) * 100
+
+    tenkan = (h.rolling(9).max() + l.rolling(9).min()) / 2
+    kijun = (h.rolling(26).max() + l.rolling(26).min()) / 2
+    d["ichimoku_tk_gap"] = (tenkan - kijun) / c * 100
+    senkou_a = ((tenkan + kijun) / 2).shift(26)
+    senkou_b = ((h.rolling(52).max() + l.rolling(52).min()) / 2).shift(26)
+    d["price_vs_cloud"] = (c - (senkou_a + senkou_b) / 2) / c * 100
+
+    atr10 = tr.ewm(alpha=1 / 10, adjust=False).mean()
+    d["supertrend_dir"] = _supertrend_dir(h.to_numpy(float), l.to_numpy(float),
+                                          c.to_numpy(float), atr10.to_numpy(float))
+    sar = _parabolic_sar(h.to_numpy(float), l.to_numpy(float))
+    d["sar_pos"] = (c.to_numpy(float) - sar) / c.to_numpy(float) * 100
+
+    d["bb_bandwidth"] = 4 * sd20 / sma20 * 100
+    d["bb_pct_b"] = (c - (sma20 - 2 * sd20)) / (4 * sd20).replace(0, np.nan)
+    ema20 = c.ewm(span=20, adjust=False).mean()
+    d["keltner_pos"] = (c - ema20) / (2 * d["atr14"]).replace(0, np.nan)
+    d["atr_regime"] = d["atr14"] / d["atr14"].rolling(60).mean()
+    d["vol_percentile"] = d["atr_pct"].rolling(252).rank(pct=True) * 100
+
+    # ---- volume / calendar (market_context group, per-stock part)
+    d["dow_scaled"] = (d["date"].dt.dayofweek - 2) / 2.0
+    vol_mean_prior = v.shift(1).rolling(20).mean()
+    vol_sd_prior = v.shift(1).rolling(20).std()
+    d["vol_zscore"] = (v - vol_mean_prior) / vol_sd_prior.replace(0, np.nan)
+    up_vol = v.where(c > prev_c, 0.0).rolling(10).sum()
+    dn_vol = v.where(c < prev_c, 0.0).rolling(10).sum()
+    d["updown_vol_ratio10"] = np.log((up_vol + 1) / (dn_vol + 1)).clip(-3, 3)
+
     # Label: does tomorrow close higher than today? (shifted, no leakage)
     d["label"] = (c.shift(-1) > c).astype(float)
     d.loc[d.index[-1], "label"] = np.nan
     return d
+
+
+def add_market_context(data: dict, nifty: pd.DataFrame | None):
+    """Universe/NIFTY features, computed per date from same-day data only.
+    Falls back to the universe-average return as market proxy if the NIFTY
+    fetch failed, so rs/beta/corr are still defined."""
+    mkt = (pd.concat([d[["date", "ret_1d"]] for d in data.values()])
+           .groupby("date")["ret_1d"].mean())
+    if nifty is not None and len(nifty) > 300:
+        nifty = nifty.copy()
+        nifty["nret1"] = nifty["close"].pct_change(1) * 100
+        nifty["nret20"] = nifty["close"].pct_change(20) * 100
+        nret1_by_date = nifty.set_index("date")["nret1"]
+        nret20_by_date = nifty.set_index("date")["nret20"]
+        print(f"NIFTY (^NSEI): {len(nifty)} sessions")
+    else:
+        print("NIFTY fetch unavailable — using universe-average market proxy")
+        idx = (1 + mkt / 100).cumprod()
+        nret1_by_date = mkt
+        nret20_by_date = idx.pct_change(20) * 100
+
+    # Cross-sectional percentile rank of 20d return within universe, per date.
+    xs = pd.concat([d[["date", "ret_20d"]].assign(symbol=sym)
+                    for sym, d in data.items()])
+    xs["xs_rank_ret20"] = xs.groupby("date")["ret_20d"].rank(pct=True) * 100
+    xs_rank = xs.set_index(["symbol", "date"])["xs_rank_ret20"]
+
+    for sym, d in data.items():
+        d["mkt_ret1"] = d["date"].map(mkt)
+        d["rel_ret1"] = d["ret_1d"] - d["mkt_ret1"]
+        nret1 = d["date"].map(nret1_by_date)
+        d["rs_nifty_20"] = d["ret_20d"] - d["date"].map(nret20_by_date)
+        d["beta60"] = d["ret_1d"].rolling(60).cov(nret1) \
+            / nret1.rolling(60).var().replace(0, np.nan)
+        d["corr60"] = d["ret_1d"].rolling(60).corr(nret1)
+        d["xs_rank_ret20"] = [xs_rank.get((sym, dt), np.nan) for dt in d["date"]]
+
+
+# ---------------------------------------------------------------- patterns
+# (column, plain-English name, pattern-score weight) for the latest day.
+PATTERN_DEFS = [
+    ("pat_bull_engulfing", "Bullish engulfing", 25),
+    ("pat_bear_engulfing", "Bearish engulfing", -25),
+    ("pat_hammer", "Hammer", 20),
+    ("pat_shooting_star", "Shooting star", -20),
+    ("pat_doji", "Doji", 0),
+    ("pat_morning_star", "Morning star", 30),
+    ("pat_evening_star", "Evening star", -30),
+    ("pat_bull_harami", "Bullish harami", 15),
+    ("pat_bear_harami", "Bearish harami", -15),
+    ("pat_piercing", "Piercing line", 20),
+    ("pat_dark_cloud", "Dark cloud cover", -20),
+    ("pat_soldiers", "Three white soldiers", 30),
+    ("pat_crows", "Three black crows", -30),
+    ("pat_marubozu_bull", "Bullish marubozu", 15),
+    ("pat_marubozu_bear", "Bearish marubozu", -15),
+    ("pat_inside_bar", "Inside bar", 0),
+    ("pat_outside_bar", "Outside bar", 0),   # sign set from close vs open below
+    ("pat_breakout", "Breakout above 20-day high", 25),
+    ("pat_breakdown", "Breakdown below 20-day low", -25),
+    ("pat_double_bottom", "Double bottom", 20),
+    ("pat_double_top", "Double top", -20),
+    ("pat_bull_flag", "Bull flag", 15),
+    ("pat_bear_flag", "Bear flag", -15),
+    ("pat_triangle", "Triangle compression — tight range", 0),
+]
+
+
+def detect_patterns(last: pd.Series):
+    """Plain-English patterns on the latest day + net score in [-100, 100]."""
+    names, score = [], 0
+    for col, name, weight in PATTERN_DEFS:
+        if bool(last.get(col, False)):
+            names.append(name)
+            if col == "pat_outside_bar":
+                score += 10 if last["close"] > last["open"] else -10
+            else:
+                score += weight
+    if float(last.get("nr7", 0)) == 1.0:
+        names.append("NR7 — tight range")
+    gap = float(last.get("gap_pct", 0) or 0)
+    if gap >= 0.7:
+        names.append("Gap up")
+        score += 10
+    elif gap <= -0.7:
+        names.append("Gap down")
+        score -= 10
+    hh_hl = float(last.get("hh_hl_score", 0) or 0)
+    if hh_hl >= 1.0:
+        names.append("Higher highs, higher lows")
+        score += 10
+    elif hh_hl <= -1.0:
+        names.append("Lower highs, lower lows")
+        score -= 10
+    return names, int(max(-100, min(100, score)))
 
 
 # ---------------------------------------------------------------- model
@@ -176,7 +638,7 @@ class Logistic:
         n, k = Xs.shape
         w, b = np.zeros(k), 0.0
         for _ in range(iters):
-            p = 1 / (1 + np.exp(-(Xs @ w + b)))
+            p = 1 / (1 + np.exp(-np.clip(Xs @ w + b, -30, 30)))
             err = p - y
             w -= lr * (Xs.T @ err / n + l2 * w)
             b -= lr * err.mean()
@@ -185,7 +647,7 @@ class Logistic:
 
     def predict(self, X):
         Xs = np.clip((X - self.mu) / self.sd, -5, 5)
-        return 1 / (1 + np.exp(-(Xs @ self.w + self.b)))
+        return 1 / (1 + np.exp(-np.clip(Xs @ self.w + self.b, -30, 30)))
 
     def contributions(self, x):
         """Per-feature push on the log-odds, for plain-English reasons."""
@@ -201,6 +663,27 @@ def accuracy(y, p, lo=None, hi=None):
     if mask.sum() < 30:
         return None, int(mask.sum())
     return round(float(((p[mask] >= 0.5) == (y[mask] == 1)).mean()) * 100, 1), int(mask.sum())
+
+
+def auc(y, p):
+    """Rank (Mann-Whitney) AUC with tie handling."""
+    pos, neg = y == 1, y == 0
+    if pos.sum() == 0 or neg.sum() == 0:
+        return None
+    ranks = pd.Series(p).rank().to_numpy(float)  # average ranks for ties
+    return round(float((ranks[pos].sum() - pos.sum() * (pos.sum() + 1) / 2)
+                       / (pos.sum() * neg.sum())), 3)
+
+
+def metrics(y, p):
+    acc, _ = accuracy(y, p)
+    conf_hi, conf_hi_n = accuracy(y, p, hi=0.55)
+    conf_lo, conf_lo_n = accuracy(y, p, lo=0.45)
+    return {
+        "accuracy_pct": acc, "auc": auc(y, p),
+        "accuracy_prob_ge_55": conf_hi, "n_prob_ge_55": conf_hi_n,
+        "accuracy_prob_le_45": conf_lo, "n_prob_le_45": conf_lo_n,
+    }
 
 
 # ---------------------------------------------------------------- log
@@ -254,9 +737,17 @@ def live_accuracy(log: pd.DataFrame):
     }
 
 
+def _round_or_none(val, ndigits):
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return None if np.isnan(f) else round(f, ndigits)
+
+
 # ---------------------------------------------------------------- main
 def main():
-    print("Fetching 5y daily data for", len(UNIVERSE), "stocks...")
+    print("Fetching 5y daily data for", len(UNIVERSE), "stocks + NIFTY...")
     data = {}
     with cf.ThreadPoolExecutor(max_workers=10) as ex:
         for sym, df in zip(UNIVERSE, ex.map(lambda s: _safe_fetch(s), UNIVERSE)):
@@ -264,43 +755,79 @@ def main():
                 data[sym] = add_features(df)
             else:
                 print("  skip", sym, "(no/short data)")
+    nifty = _safe_fetch("^NSEI")
     print(f"Got {len(data)} stocks")
-
-    # Cross-sectional market features: how the whole universe moved, and
-    # whether this stock beat it. Computed per date from same-day data only.
-    mkt = (pd.concat([d[["date", "ret_1d"]] for d in data.values()])
-           .groupby("date")["ret_1d"].mean())
+    add_market_context(data, nifty)
     for d in data.values():
-        d["mkt_ret1"] = d["date"].map(mkt)
-        d["rel_ret1"] = d["ret_1d"] - d["mkt_ret1"]
+        d.replace([np.inf, -np.inf], np.nan, inplace=True)
 
-    # ---- training set: every stock-day with full features + known label
+    # ---- training set: every stock-day with full v1+v2 features + label.
+    # Common rows for both models, so the v1-vs-v2 comparison is identical.
     frames = []
     for sym, d in data.items():
-        f = d.dropna(subset=FEATURES + ["label"])[["date"] + FEATURES + ["label"]].copy()
+        cols = ["date"] + sorted(set(FEATURES_V1) | set(FEATURES_V2)) + ["label"]
+        f = d.dropna(subset=cols)[cols].copy()
         f["symbol"] = sym
         frames.append(f)
     allrows = pd.concat(frames).sort_values("date").reset_index(drop=True)
-    X = allrows[FEATURES].to_numpy(float)
     y = allrows["label"].to_numpy(float)
+    X1 = allrows[FEATURES_V1].to_numpy(float)
+    X2 = allrows[FEATURES_V2].to_numpy(float)
     print(f"Training rows: {len(allrows):,}  "
           f"({allrows['date'].min().date()} .. {allrows['date'].max().date()})")
 
     # ---- walk-forward validation: train first ~4y, test last ~1y
     cutoff = allrows["date"].max() - pd.Timedelta(days=365)
     tr = (allrows["date"] <= cutoff).to_numpy()
-    val_model = Logistic().fit(X[tr], y[tr])
-    p_test = val_model.predict(X[~tr])
-    wf_acc, wf_n = accuracy(y[~tr], p_test)
-    conf_hi, conf_hi_n = accuracy(y[~tr], p_test, hi=0.55)
-    conf_lo, conf_lo_n = accuracy(y[~tr], p_test, lo=0.45)
     base_rate = round(float(y[~tr].mean()) * 100, 1)
-    print(f"Walk-forward (last 1y, {wf_n:,} stock-days): accuracy {wf_acc}%  "
-          f"| prob>=55%: {conf_hi}% ({conf_hi_n:,})  | prob<=45%: {conf_lo}% ({conf_lo_n:,})  "
-          f"| always-up base rate {base_rate}%")
+
+    # v2 L2 chosen on the last 1y of the TRAIN period (never the test year).
+    val_cutoff = cutoff - pd.Timedelta(days=365)
+    sub_tr = (allrows["date"] <= val_cutoff).to_numpy()
+    val = tr & ~sub_tr
+    best_l2, best_key = None, None
+    for l2 in (0.001, 0.005, 0.02, 0.05):
+        p_val = Logistic().fit(X2[sub_tr], y[sub_tr], l2=l2).predict(X2[val])
+        m_val = metrics(y[val], p_val)
+        print(f"  v2 L2={l2}: validation (last 1y of train) "
+              f"accuracy {m_val['accuracy_pct']}%  AUC {m_val['auc']}")
+        key = (m_val["accuracy_pct"], m_val["auc"] or 0)
+        if best_key is None or key > best_key:
+            best_l2, best_key = l2, key
+    print(f"Chosen v2 L2: {best_l2}")
+
+    m_v1 = metrics(y[~tr], Logistic().fit(X1[tr], y[tr]).predict(X1[~tr]))
+    m_v2 = metrics(y[~tr], Logistic().fit(X2[tr], y[tr], l2=best_l2).predict(X2[~tr]))
+    for name, m in (("v1 (16 features)", m_v1), ("v2 (60 features)", m_v2)):
+        print(f"Walk-forward {name} (last 1y, {(~tr).sum():,} stock-days): "
+              f"accuracy {m['accuracy_pct']}%  AUC {m['auc']}  "
+              f"| prob>=55%: {m['accuracy_prob_ge_55']}% ({m['n_prob_ge_55']:,})  "
+              f"| prob<=45%: {m['accuracy_prob_le_45']}% ({m['n_prob_le_45']:,})  "
+              f"| always-up base rate {base_rate}%")
+    for name, m in (("v1", m_v1), ("v2", m_v2)):
+        if m["accuracy_pct"] is not None and m["accuracy_pct"] > 60:
+            print(f"WARNING: {name} test accuracy >60% — suspect leakage!")
+
+    # Ship v2 unless it is clearly worse than v1 on the unseen test year.
+    v2_worse = (m_v2["accuracy_pct"] < m_v1["accuracy_pct"] - 0.3
+                and (m_v2["accuracy_prob_ge_55"] or 0)
+                < (m_v1["accuracy_prob_ge_55"] or 0))
+    shipped = "v1" if v2_worse else "v2"
+    print(f"Shipping: {shipped}"
+          + (" (v2 worse than v1 on test; patterns still published)"
+             if v2_worse else ""))
+    features = FEATURES_V2 if shipped == "v2" else FEATURES_V1
+    feature_groups = FEATURE_GROUPS_V2 if shipped == "v2" else {"core": FEATURES_V1}
+    m_shipped = m_v2 if shipped == "v2" else m_v1
 
     # ---- final model: retrain on everything, including the newest day
-    model = Logistic().fit(X, y)
+    X = X2 if shipped == "v2" else X1
+    model = Logistic().fit(X, y, l2=best_l2 if shipped == "v2" else 0.005)
+    top_weights = [
+        {"feature": features[i], "weight": round(float(model.w[i]), 3)}
+        for i in np.argsort(-np.abs(model.w))[:12]
+    ]
+    print("Top weights:", [(t["feature"], t["weight"]) for t in top_weights])
 
     # ---- self-learning loop: score old predictions, log today's
     log = score_log(load_log(), data)
@@ -310,8 +837,9 @@ def main():
     stocks, new_rows = [], []
     for sym, d in data.items():
         last = d.iloc[-1]
-        x = last[FEATURES].to_numpy(float)
+        x = last[features].to_numpy(float)
         if np.isnan(x).any():
+            print("  skip prediction", sym, "(missing latest features)")
             continue
         prob_up = round(float(model.predict(x.reshape(1, -1))[0]) * 100, 1)
         prob_up = min(max(prob_up, 1.0), 99.0)
@@ -319,11 +847,22 @@ def main():
 
         contrib = model.contributions(x)
         order = np.argsort(-np.abs(contrib))[:3]
-        reasons = [REASONS[FEATURES[i]][0 if contrib[i] > 0 else 1] for i in order]
+        # Phrase by the feature's actual state (standardized value sign),
+        # not by contribution sign — see REASONS comment.
+        z = np.clip((x - model.mu) / model.sd, -5, 5)
+        reasons = [REASONS[features[i]][0 if z[i] > 0 else 1] for i in order]
 
         c = d["close"]
         def ret(n):
             return round(float(c.iloc[-1] / c.iloc[-1 - n] - 1) * 100, 1) if len(c) > n else None
+
+        patterns, pattern_score = detect_patterns(last)
+        tail = d.tail(60)
+        candles = [{
+            "d": row["date"].strftime("%Y-%m-%d"),
+            "o": round(float(row["open"]), 2), "h": round(float(row["high"]), 2),
+            "l": round(float(row["low"]), 2), "c": round(float(row["close"]), 2),
+        } for _, row in tail.iterrows()]
 
         stocks.append({
             "symbol": sym,
@@ -342,6 +881,18 @@ def main():
             },
             "sparkline": [round(float(v), 2) for v in c.tail(90)],
             "top_reasons": reasons,
+            "patterns": patterns,
+            "pattern_score": pattern_score,
+            "candles": candles,
+            "sma20": [_round_or_none(v, 2) for v in tail["sma20"]],
+            "sma50": [_round_or_none(v, 2) for v in tail["sma50"]],
+            "indicators": {
+                "stoch_k": _round_or_none(last["stoch_k"], 1),
+                "adx": _round_or_none(last["adx14"], 1),
+                "mfi": _round_or_none(last["mfi14"], 1),
+                "williams_r": _round_or_none(last["williams_r"], 1),
+                "cci": _round_or_none(last["cci20"], 1),
+            },
         })
         new_rows.append({
             "date": pred_date, "symbol": sym, "prob_up": prob_up,
@@ -365,14 +916,31 @@ def main():
         "prediction_for": "next trading day after " + pred_date,
         "data_through": pred_date,
         "model": {
-            "type": "Logistic regression (from scratch, numpy) on 16 technical + market features",
+            "version": "v2",
+            "type": (f"Logistic regression (from scratch, numpy) on "
+                     f"{len(features)} candlestick-pattern, chart-structure, "
+                     f"technical + market features"
+                     if shipped == "v2" else
+                     "Logistic regression (from scratch, numpy) on 16 technical "
+                     "+ market features (v2 patterns published; v2 model did "
+                     "not beat v1 in walk-forward validation)"),
             "trained_on_rows": int(len(allrows)),
             "train_date_range": f"{allrows['date'].min().date()} to {allrows['date'].max().date()}",
-            "features": FEATURES,
+            "feature_count": len(features),
+            "features": features,
+            "feature_groups": feature_groups,
+            "top_weights": top_weights,
+            "validation": {
+                "v1": m_v1, "v2": m_v2,
+                "chosen_l2": best_l2, "shipped": shipped,
+            },
             "walk_forward": {
-                "accuracy_pct": wf_acc, "test_stock_days": wf_n,
-                "accuracy_prob_ge_55": conf_hi, "n_prob_ge_55": conf_hi_n,
-                "accuracy_prob_le_45": conf_lo, "n_prob_le_45": conf_lo_n,
+                "accuracy_pct": m_shipped["accuracy_pct"],
+                "test_stock_days": int((~tr).sum()),
+                "accuracy_prob_ge_55": m_shipped["accuracy_prob_ge_55"],
+                "n_prob_ge_55": m_shipped["n_prob_ge_55"],
+                "accuracy_prob_le_45": m_shipped["accuracy_prob_le_45"],
+                "n_prob_le_45": m_shipped["n_prob_le_45"],
                 "always_up_base_rate_pct": base_rate,
                 "note": "Trained on first ~4 years, tested on the last 1 year it never saw.",
             },
@@ -390,10 +958,15 @@ def main():
     }
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     with open(OUT_PATH, "w") as f:
-        json.dump(payload, f, indent=1)
-    print(f"Wrote {OUT_PATH} ({len(stocks)} stocks)")
+        json.dump(payload, f, separators=(",", ":"))
+    size_kb = os.path.getsize(OUT_PATH) / 1024
+    print(f"Wrote {OUT_PATH} ({len(stocks)} stocks, {size_kb:.0f} KB)")
     print("Top 5:", [(s["symbol"], s["prob_up"]) for s in stocks[:5]])
     print("Bottom 5:", [(s["symbol"], s["prob_up"]) for s in stocks[-5:]])
+    with_patterns = [s for s in stocks if s["patterns"]]
+    print(f"Stocks with patterns today: {len(with_patterns)}/{len(stocks)}")
+    for s in with_patterns[:8]:
+        print(f"  {s['symbol']} score={s['pattern_score']:+d} {s['patterns']}")
 
 
 def _safe_fetch(sym):
