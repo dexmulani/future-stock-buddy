@@ -745,6 +745,262 @@ def _round_or_none(val, ndigits):
     return None if np.isnan(f) else round(f, ndigits)
 
 
+# ---------------------------------------------------------------- paper trading
+# Fake-money test of the model, published on the site. Simple fixed rules:
+#   start Rs 50,000 - one trade per trading day - buy the stock with the
+#   highest chance of going up, only if that chance is 53% or more,
+#   otherwise sit out - invest 20% of the current balance - buy at the
+#   day's open, sell at the day's close - 0.05% round-trip costs deducted.
+# State lives inside public/data/market.json ("paper" section), because the
+# daily workflow commits that file; each run reads the previous state back,
+# settles any finished trade, and records the next decision. Re-runs are
+# idempotent: a decision is keyed by the prediction date it was made from.
+PAPER_START = 50000.0
+PAPER_FRACTION = 0.20
+PAPER_MIN_PROB = 53.0
+PAPER_COST = 0.0005  # 0.05% of invested amount, round trip
+
+# One plain-English sentence per feature state, for the website's
+# "why" line. No jargon: a first-time visitor should get it instantly.
+PLAIN_REASONS = {
+    "ret_1d": ("It went up yesterday — buyers are active", "It fell yesterday"),
+    "ret_5d": ("It has been rising all week", "It has been falling all week"),
+    "ret_20d": ("It has been rising for a month", "It has been falling for a month — often bounces back after a long fall"),
+    "rsi14": ("Buyers look active, not tired yet", "It looks oversold — fallen a lot, may bounce"),
+    "macd_hist_pct": ("Its trend is turning up", "Its trend is turning down"),
+    "vs_sma20": ("It is above its recent average price", "It is below its recent average price"),
+    "vs_sma50": ("It is in an uptrend", "It is in a downtrend"),
+    "vs_sma200": ("Long-term trend is up", "Long-term trend is down"),
+    "ema_gap": ("Short-term trend is rising", "Short-term trend is falling"),
+    "vol_ratio": ("More people than usual are trading it", "Very few people are trading it"),
+    "atr_pct": ("It moves a lot each day", "It barely moves each day"),
+    "dist_52w_high": ("It is near its highest price of the year", "It is far below its highest price of the year"),
+    "zscore20": ("It has run up fast — may need a rest", "It has dropped fast — may bounce back"),
+    "range_pos": ("It closed near the day's highest price", "It closed near the day's lowest price"),
+    "mkt_ret1": ("The whole market went up yesterday", "The whole market fell yesterday"),
+    "rel_ret1": ("It did better than the market yesterday", "It did worse than the market yesterday"),
+    "engulfing": ("Yesterday's candle shows buyers taking over", "Yesterday's candle shows sellers taking over"),
+    "hammer_shooting": ("Sellers pushed it down, buyers pushed it back up", "Buyers pushed it up, sellers pushed it back down"),
+    "star_pattern": ("A reversal pattern — fall may be ending", "A reversal pattern — rise may be ending"),
+    "harami": ("The fall is slowing down", "The rise is slowing down"),
+    "piercing_darkcloud": ("Buyers recovered most of yesterday's fall", "Sellers erased most of yesterday's gain"),
+    "three_soldiers_crows": ("Three steady up days in a row", "Three steady down days in a row"),
+    "marubozu_score": ("Buyers were in full control yesterday", "Sellers were in full control yesterday"),
+    "shadow_asym": ("Dips are being bought quickly", "Rallies are being sold quickly"),
+    "hh_hl_score": ("It keeps making higher highs — healthy uptrend", "It keeps making lower lows — weak trend, may bounce"),
+    "double_top_bottom": ("It bounced from this level before — support nearby", "It failed at this level before — ceiling nearby"),
+    "breakout20": ("It just broke above its recent high", "It just broke below its recent low"),
+    "sr_position": ("It is near a ceiling where it failed before", "It is near a floor where it bounced before"),
+    "flag_score": ("Pausing after a sharp rise — often continues up", "Pausing after a sharp fall"),
+    "triangle_compression": ("Price is squeezed tight — a bigger move may be coming", "Price range is wide and loose"),
+    "nr7": ("Very quiet day — often followed by a bigger move", "Normal trading range"),
+    "gap_pct": ("It opened much higher than yesterday's close", "It opened much lower than yesterday's close"),
+    "trendline_slope20": ("Its trend line points up", "Its trend line points down"),
+    "donchian_pos": ("Near the top of its recent range", "Near the bottom of its recent range — may bounce"),
+    "fib_pos60": ("High in its recent range", "Low in its recent range"),
+    "pivot_dist": ("Trading above yesterday's middle level", "Trading below yesterday's middle level"),
+    "stoch_k": ("Momentum looks strong", "Momentum looks washed out — may bounce"),
+    "stoch_kd_diff": ("Momentum is turning up", "Momentum is turning down"),
+    "cci20": ("Momentum is strong", "Momentum is weak — may bounce"),
+    "adx14": ("It has a clear, strong trend", "No clear trend right now"),
+    "di_diff": ("Buyers are stronger than sellers", "Sellers are stronger than buyers"),
+    "obv_slope": ("Money is quietly flowing in", "Money is quietly flowing out"),
+    "mfi14": ("Money is flowing in", "Money is flowing out — may be oversold"),
+    "roc10": ("Rising fast over 10 days", "Falling fast over 10 days — may bounce"),
+    "ichimoku_tk_gap": ("Trend signals point up", "Trend signals point down"),
+    "price_vs_cloud": ("Above its long-term trend cloud", "Below its long-term trend cloud"),
+    "supertrend_dir": ("Trend-following signal says up", "Trend-following signal says down"),
+    "sar_pos": ("Trend signal says up", "Trend signal says down"),
+    "bb_bandwidth": ("Its moves are getting bigger", "Its moves are getting smaller — calm before a move"),
+    "bb_pct_b": ("Near the top of its usual range", "Near the bottom of its usual range — may bounce"),
+    "keltner_pos": ("High in its usual range", "Low in its usual range"),
+    "atr_regime": ("It is moving more than usual lately", "It is calmer than usual lately"),
+    "vol_percentile": ("Unusually jumpy this year", "Unusually calm this year"),
+    "rs_nifty_20": ("It is beating the overall market", "It is lagging the overall market"),
+    "beta60": ("It moves more than the market", "It moves less than the market"),
+    "corr60": ("It moves with the overall market", "It moves on its own, not with the market"),
+    "xs_rank_ret20": ("One of the strongest stocks this month", "One of the weakest stocks this month — may bounce"),
+    "dow_scaled": ("Later in the trading week", "Early in the trading week"),
+    "dist_52w_low": ("Well above its lowest price of the year", "Near its lowest price of the year"),
+    "vol_zscore": ("Unusually heavy trading — big interest", "Unusually quiet trading"),
+    "updown_vol_ratio10": ("More trading on up days than down days", "More trading on down days than up days"),
+}
+
+
+def _paper_default():
+    return {
+        "starting_balance": PAPER_START,
+        "balance": PAPER_START,
+        "trades": [],            # closed trades, oldest first
+        "equity_curve": [],      # [{date, equity}] after each closed trade
+        "open_trade": None,      # {decided_on, symbol, prob_up}
+        "last_decision": None,   # {decided_on, action, symbol, prob_up}
+    }
+
+
+def _load_paper_state():
+    """Previous paper state is stored in the published market.json."""
+    try:
+        with open(OUT_PATH) as f:
+            prev = json.load(f)
+        state = prev.get("paper", {}).get("_state")
+        if isinstance(state, dict) and "balance" in state:
+            merged = _paper_default()
+            merged.update(state)
+            return merged
+    except Exception:
+        pass
+    return _paper_default()
+
+
+def _settle_paper(state, data, now_ist):
+    """Close the pending trade on the first completed trading day after
+    the decision date, buying at that day's open, selling at its close."""
+    open_trade = state.get("open_trade")
+    if not open_trade:
+        return state
+    df = data.get(open_trade["symbol"])
+    if df is None:
+        return state
+    decided = pd.Timestamp(open_trade["decided_on"])
+    after = df[df["date"] > decided]
+    if after.empty:
+        return state  # trade day hasn't happened yet (weekend/holiday)
+    row = after.iloc[0]
+    trade_date = row["date"]
+    today = pd.Timestamp(now_ist.date())
+    if trade_date >= today and now_ist.hour * 60 + now_ist.minute < 15 * 60 + 30:
+        return state  # today's candle is still forming; settle after close
+    entry, exit_ = float(row["open"]), float(row["close"])
+    budget = state["balance"] * PAPER_FRACTION
+    qty = max(1, int(budget // entry))
+    invested = round(qty * entry, 2)
+    pnl = round(qty * (exit_ - entry) - PAPER_COST * invested, 2)
+    state["balance"] = round(state["balance"] + pnl, 2)
+    state["trades"].append({
+        "date": trade_date.strftime("%Y-%m-%d"),
+        "decided_on": open_trade["decided_on"],
+        "symbol": open_trade["symbol"],
+        "prob_up": open_trade["prob_up"],
+        "entry_open": round(entry, 2),
+        "exit_close": round(exit_, 2),
+        "qty": qty,
+        "invested": invested,
+        "pnl": pnl,
+        "status": "closed",
+    })
+    state["equity_curve"].append({
+        "date": trade_date.strftime("%Y-%m-%d"),
+        "equity": state["balance"],
+    })
+    state["open_trade"] = None
+    print(f"Paper trade settled: {open_trade['symbol']} "
+          f"{entry:.2f} -> {exit_:.2f}  P&L Rs {pnl:+,.0f}  "
+          f"balance Rs {state['balance']:,.0f}")
+    return state
+
+
+def _decide_paper(state, stocks, pred_date, latest_completed):
+    """Record tomorrow's paper trade from today's completed predictions.
+    Idempotent: one decision per prediction date."""
+    if not latest_completed or not stocks:
+        return state
+    if state.get("open_trade"):
+        return state
+    last = state.get("last_decision") or {}
+    if last.get("decided_on") == pred_date:
+        return state
+    top = stocks[0]  # stocks are sorted by prob_up desc
+    if top["prob_up"] >= PAPER_MIN_PROB:
+        state["open_trade"] = {
+            "decided_on": pred_date,
+            "symbol": top["symbol"],
+            "prob_up": top["prob_up"],
+        }
+        action = "buy"
+        print(f"Paper trade queued: buy {top['symbol']} next trading day "
+              f"(chance up {top['prob_up']}%)")
+    else:
+        action = "sat_out"
+        print(f"Paper trading sat out: best chance {top['symbol']} "
+              f"{top['prob_up']}% < {PAPER_MIN_PROB}%")
+    state["last_decision"] = {
+        "decided_on": pred_date, "action": action,
+        "symbol": top["symbol"], "prob_up": top["prob_up"],
+    }
+    return state
+
+
+def _paper_backtest(allrows, test_mask, p_test, data):
+    """Same paper rules over the walk-forward test year, using only
+    out-of-sample probabilities. Clearly separate from live results."""
+    test = allrows[test_mask].copy()
+    test["prob"] = p_test * 100
+    # next trading day's open/close per (symbol, date)
+    nxt = {}
+    for sym, d in data.items():
+        dd = d[["date", "open", "close"]].copy()
+        dd["next_open"] = dd["open"].shift(-1)
+        dd["next_close"] = dd["close"].shift(-1)
+        dd["next_date"] = dd["date"].shift(-1)
+        for r in dd.itertuples(index=False):
+            if pd.notna(r.next_open):
+                nxt[(sym, r.date)] = (r.next_date, float(r.next_open),
+                                      float(r.next_close))
+    balance, trades, wins = PAPER_START, 0, 0
+    for date, group in test.groupby("date"):
+        top = group.loc[group["prob"].idxmax()]
+        if top["prob"] < PAPER_MIN_PROB:
+            continue
+        got = nxt.get((top["symbol"], date))
+        if not got:
+            continue
+        _, entry, exit_ = got
+        qty = max(1, int((balance * PAPER_FRACTION) // entry))
+        invested = qty * entry
+        pnl = qty * (exit_ - entry) - PAPER_COST * invested
+        balance += pnl
+        trades += 1
+        wins += int(pnl > 0)
+    return {
+        "period": (f"{test['date'].min().date()} to "
+                   f"{test['date'].max().date()}"),
+        "trades": trades,
+        "wins": wins,
+        "win_rate_pct": round(wins / trades * 100, 1) if trades else None,
+        "starting_balance": PAPER_START,
+        "ending_balance": round(balance, 2),
+        "total_pnl": round(balance - PAPER_START, 2),
+        "note": ("Same rules, replayed on the last year the model had never "
+                 "seen in training. Past replay, not a promise."),
+    }
+
+
+def _paper_payload(state, backtest):
+    trades = state["trades"]
+    wins = sum(1 for t in trades if t["pnl"] > 0)
+    return {
+        "rule": ("Fake Rs 50,000. Every trading day it buys the one stock "
+                 "with the highest chance of going up (only if 53% or "
+                 "more, else it sits out), invests 20% of the balance, "
+                 "buys at the open and sells at the close. Costs deducted."),
+        "starting_balance": state["starting_balance"],
+        "balance": state["balance"],
+        "total_pnl": round(state["balance"] - state["starting_balance"], 2),
+        "total_pnl_pct": round(
+            (state["balance"] / state["starting_balance"] - 1) * 100, 2),
+        "trades_closed": len(trades),
+        "wins": wins,
+        "win_rate_pct": round(wins / len(trades) * 100, 1) if trades else None,
+        "open_trade": state.get("open_trade"),
+        "last_decision": state.get("last_decision"),
+        "recent_trades": list(reversed(trades[-10:])),
+        "equity_curve": state["equity_curve"],
+        "backtest": backtest,
+        "_state": state,  # persisted for the next run; site ignores it
+    }
+
+
 # ---------------------------------------------------------------- main
 def main():
     print("Fetching 5y daily data for", len(UNIVERSE), "stocks + NIFTY...")
@@ -796,8 +1052,10 @@ def main():
             best_l2, best_key = l2, key
     print(f"Chosen v2 L2: {best_l2}")
 
-    m_v1 = metrics(y[~tr], Logistic().fit(X1[tr], y[tr]).predict(X1[~tr]))
-    m_v2 = metrics(y[~tr], Logistic().fit(X2[tr], y[tr], l2=best_l2).predict(X2[~tr]))
+    p_test_v1 = Logistic().fit(X1[tr], y[tr]).predict(X1[~tr])
+    p_test_v2 = Logistic().fit(X2[tr], y[tr], l2=best_l2).predict(X2[~tr])
+    m_v1 = metrics(y[~tr], p_test_v1)
+    m_v2 = metrics(y[~tr], p_test_v2)
     for name, m in (("v1 (16 features)", m_v1), ("v2 (60 features)", m_v2)):
         print(f"Walk-forward {name} (last 1y, {(~tr).sum():,} stock-days): "
               f"accuracy {m['accuracy_pct']}%  AUC {m['auc']}  "
@@ -847,6 +1105,19 @@ def main():
 
         contrib = model.contributions(x)
         order = np.argsort(-np.abs(contrib))[:3]
+        # Plain-English "why": the signal pushing hardest in the
+        # direction of the prediction.
+        z_all = np.clip((x - model.mu) / model.sd, -5, 5)
+        main_i = int(np.argmax(contrib)) if prob_up >= 50 else int(np.argmin(contrib))
+        plain = PLAIN_REASONS.get(features[main_i])
+        plain_reason = (plain[0 if z_all[main_i] > 0 else 1] if plain
+                        else "A mix of chart signals")
+        # Mean-reversion honesty: when the strongest signal looks bearish
+        # but pushes the chance UP (or vice versa), say why in plain words.
+        if prob_up >= 50 and contrib[main_i] > 0 and z_all[main_i] < 0:
+            plain_reason += " — stocks often bounce back after this"
+        elif prob_up < 50 and contrib[main_i] < 0 and z_all[main_i] > 0:
+            plain_reason += " — stocks often cool off after this"
         # Phrase by the feature's actual state (standardized value sign),
         # not by contribution sign — see REASONS comment.
         z = np.clip((x - model.mu) / model.sd, -5, 5)
@@ -873,6 +1144,9 @@ def main():
             "prob_down": round(100 - prob_up, 1),
             "signal": signal,
             "expected_move_pct": round(float(last["atr_pct"]) * 0.8, 2),
+            "expected_move_rs": round(
+                float(last["close"]) * float(last["atr_pct"]) * 0.8 / 100, 2),
+            "plain_reason": plain_reason,
             "returns": {"1w": ret(5), "1m": ret(21), "3m": ret(63), "1y": ret(252)},
             "rsi": round(float(last["rsi14"]), 1),
             "trend": {
@@ -911,12 +1185,29 @@ def main():
     print(f"Predictions logged for {pred_date}: {len(new_rows)}  | live record: {live}")
 
     stocks.sort(key=lambda s: -s["prob_up"])
+
+    # ---- paper trading: settle finished trade, decide the next one
+    now_ist = datetime.now(IST)
+    latest_completed = (
+        latest_date.date() < now_ist.date()
+        or now_ist.hour * 60 + now_ist.minute >= 15 * 60 + 30)
+    paper_state = _load_paper_state()
+    paper_state = _settle_paper(paper_state, data, now_ist)
+    paper_state = _decide_paper(paper_state, stocks, pred_date,
+                                latest_completed)
+    paper_bt = _paper_backtest(
+        allrows, ~tr, p_test_v2 if shipped == "v2" else p_test_v1, data)
+    print(f"Paper backtest (test year): {paper_bt['trades']} trades, "
+          f"win rate {paper_bt['win_rate_pct']}%, "
+          f"P&L Rs {paper_bt['total_pnl']:+,.0f}")
+    paper = _paper_payload(paper_state, paper_bt)
+
     payload = {
         "generated_at": datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST"),
         "prediction_for": "next trading day after " + pred_date,
         "data_through": pred_date,
         "model": {
-            "version": "v2",
+            "version": "v3",
             "type": (f"Logistic regression (from scratch, numpy) on "
                      f"{len(features)} candlestick-pattern, chart-structure, "
                      f"technical + market features"
@@ -950,6 +1241,7 @@ def main():
                               "data including the newest day, and publishes fresh "
                               "probabilities. Track record: ml/predictions_log.csv"),
         },
+        "paper": paper,
         "disclaimer": ("Educational project, not financial advice. Probabilities are "
                        "estimates from past chart patterns; the model is right only "
                        "slightly more often than a coin flip. Never trade money you "
