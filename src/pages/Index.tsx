@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Search, X } from "lucide-react";
 
-/* Stock Pulse v4 — minimalist, plain words, big numbers.
+/* Stock Pulse v5 — minimalist, plain words, big numbers.
    The big number is the EXPECTED % PRICE CHANGE for today (or the next
    trading day), with a clear Good to buy / Sell-avoid / Wait badge.
    Chance-up is secondary. Technical detail lives behind
@@ -18,6 +18,10 @@ type Stock = {
   already_moved_pct?: number | null;
   expected_change_pct?: number;
   expected_price?: number;
+  expected_range_pct?: number;
+  expected_low_price?: number;
+  expected_high_price?: number;
+  typical_move_pct?: number | null;
   action?: "BUY" | "SELL" | "WAIT";
   prob_up: number;
   prob_down?: number;
@@ -87,6 +91,13 @@ type Data = {
       correlation?: number;
       rule?: string;
     };
+    expected_range?: {
+      method?: string;
+      mae_pct: number;
+      naive_mae_pct?: number;
+      correlation?: number;
+      band_close_coverage_pct?: number;
+    };
     live?: { scored: number; overall_pct: number | null };
   };
   stocks: Stock[];
@@ -128,16 +139,68 @@ const PATTERN_PLAIN: Record<string, string> = {
 const inr = (n: number) =>
   "₹" + n.toLocaleString("en-IN", { maximumFractionDigits: n >= 1000 ? 0 : 2 });
 const signedInr = (n: number) => (n >= 0 ? "+" : "−") + inr(Math.abs(n));
-const signedPct = (n: number | null | undefined) =>
-  n == null ? "—" : `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
+const signedPct = (n: number | null | undefined, digits = 1) =>
+  n == null ? "—" : `${n >= 0 ? "+" : ""}${n.toFixed(digits)}%`;
 
-/* Expected change is small by nature (usually ±0.1%), so show 2 decimals
-   when 1 decimal would round the signal away to +0.0%. */
-const expectedPct = (n: number | null | undefined) => {
-  if (n == null) return "—";
-  const digits = Math.abs(n) < 0.05 && n !== 0 ? 2 : 1;
-  return `${n >= 0 ? "+" : ""}${n.toFixed(digits)}%`;
-};
+/* Expected change is small by nature (usually ±0.1%), so ALWAYS show
+   2 decimals — at 1 decimal every stock reads "+0.1%" and they look
+   identical when they are not (+0.13% vs +0.11% vs -0.02%). */
+const expectedPct = (n: number | null | undefined) =>
+  n == null ? "—" : `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+
+/* "How much will it move today?" — the expected high-low range, which
+   is genuinely predictable (about 1-3% for big stocks), unlike the
+   exact closing %. */
+function RangeLine({ stock: s, dayLabel }: { stock: Stock; dayLabel: string }) {
+  if (s.expected_range_pct == null) return null;
+  return (
+    <p className="mt-3 text-[15px] leading-relaxed text-zinc-300">
+      Usually moves about{" "}
+      <span className="font-semibold text-zinc-100">
+        {s.expected_range_pct.toFixed(1)}%
+      </span>{" "}
+      in a day (high to low)
+      {s.expected_low_price != null && s.expected_high_price != null && (
+        <>
+          {" "}— {dayLabel === "today" ? "today" : "that day"} likely
+          between {inr(s.expected_low_price)} and {inr(s.expected_high_price)}
+        </>
+      )}
+      .
+    </p>
+  );
+}
+
+/* Simple band visual: low ---- expected ---- high, with now marker. */
+function RangeBand({ stock: s }: { stock: Stock }) {
+  const lo = s.expected_low_price, hi = s.expected_high_price;
+  const exp = s.expected_price;
+  if (lo == null || hi == null || exp == null || hi <= lo) return null;
+  const pad = (hi - lo) * 0.15;
+  const min = Math.min(lo, s.price) - pad;
+  const max = Math.max(hi, s.price) + pad;
+  const pos = (v: number) => `${((v - min) / (max - min)) * 100}%`;
+  return (
+    <div className="mt-5">
+      <div className="relative h-3 rounded-full bg-zinc-800">
+        <div className="absolute h-full rounded-full bg-sky-500/40"
+          style={{ left: pos(lo), width: `calc(${pos(hi)} - ${pos(lo)})` }} />
+        <div className="absolute top-1/2 h-5 w-1 -translate-x-1/2 -translate-y-1/2 rounded bg-zinc-100"
+          style={{ left: pos(exp) }} title="Expected price" />
+        <div className="absolute top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-zinc-950 bg-amber-400"
+          style={{ left: pos(s.price) }} title="Price now" />
+      </div>
+      <div className="mt-2 flex justify-between text-sm text-zinc-500">
+        <span>Low {inr(lo)}</span>
+        <span className="text-zinc-300">Expected {inr(exp)}</span>
+        <span>High {inr(hi)}</span>
+      </div>
+      <p className="mt-1 text-sm text-zinc-500">
+        <span className="text-amber-400">●</span> price now ({inr(s.price)})
+      </p>
+    </div>
+  );
+}
 
 type Action = "BUY" | "SELL" | "WAIT";
 const actionOf = (s: Stock): Action =>
@@ -305,14 +368,15 @@ function ActionCard({ stock: s, dayLabel, onSelect }: {
           <> · {inr(s.prev_close)} → about {inr(s.expected_price)}</>
         )}
       </div>
-      <p className="mt-4 text-[15px] leading-relaxed text-zinc-300">
+      <RangeLine stock={s} dayLabel={dayLabel} />
+      <p className="mt-3 text-[15px] leading-relaxed text-zinc-400">
         {s.plain_reason ?? "A mix of chart signals."}
       </p>
       <p className="mt-3 text-sm text-zinc-500">
         {s.prob_up.toFixed(0)}% chance up · now {inr(s.price)}
         {s.already_moved_pct != null && (
           <span className={s.already_moved_pct >= 0 ? "text-emerald-400" : "text-red-400"}>
-            {" "}· already {signedPct(s.already_moved_pct)} today
+            {" "}· already {signedPct(s.already_moved_pct, 2)} today
           </span>
         )}
       </p>
@@ -339,7 +403,7 @@ function Detail({ stock: s, dayLabel, onClose }: {
             <p className="text-zinc-500">{s.name} · now {inr(s.price)}
               {s.already_moved_pct != null && (
                 <span className={s.already_moved_pct >= 0 ? "text-emerald-400" : "text-red-400"}>
-                  {" "}({signedPct(s.already_moved_pct)} already today)
+                  {" "}({signedPct(s.already_moved_pct, 2)} already today)
                 </span>
               )}
             </p>
@@ -372,18 +436,21 @@ function Detail({ stock: s, dayLabel, onClose }: {
           <div className="mt-4"><ChanceBar prob={s.prob_up} /></div>
           {s.already_moved_pct != null && (
             <p className="mt-3 text-zinc-400">
-              Already {signedPct(s.already_moved_pct)} today. The expected
+              Already {signedPct(s.already_moved_pct, 2)} today. The expected
               change above is the morning view for the full day, compared
               with yesterday's close.
             </p>
           )}
         </div>
+        <RangeLine stock={s} dayLabel={dayLabel} />
+        <RangeBand stock={s} />
         <p className="mt-4 text-lg leading-relaxed text-zinc-200">
           {s.plain_reason ?? "A mix of chart signals."}
         </p>
-        {s.expected_move_rs != null && (
+        {s.typical_move_pct != null && (
           <p className="mt-2 text-zinc-400">
-            On a normal day it moves about {inr(s.expected_move_rs)} up or down.
+            On a normal day its price changes by about{" "}
+            {s.typical_move_pct.toFixed(1)}% (average of the last 60 days).
           </p>
         )}
 
@@ -482,6 +549,11 @@ export default function Index() {
         <p className="mt-3 text-sm text-zinc-600">
           Prices refresh every 30 minutes in market hours. The expected
           change is the morning view, based on yesterday's close.
+        </p>
+        <p className="mx-auto mt-4 max-w-xl rounded-2xl bg-zinc-900 px-5 py-3 text-[15px] leading-relaxed text-zinc-300 ring-1 ring-zinc-800">
+          Nobody can know the exact % a stock will change today. The model
+          gives its best estimate (small, like +0.13%) and the usual range
+          it moves in a day. Big stocks normally move 1–3% a day.
         </p>
       </header>
 
@@ -618,6 +690,7 @@ export default function Index() {
           <div className="min-w-0 flex-1">Stock</div>
           <div className="hidden w-16 sm:block" />
           <div className="w-24 text-right">Expected {dayTitle}</div>
+          <div className="hidden w-24 text-right md:block">Usual daily move</div>
           <div className="hidden w-20 text-right sm:block">Already today</div>
           <div className="w-28 text-right">Action</div>
         </div>
@@ -637,8 +710,11 @@ export default function Index() {
                   </div>
                   <div className="text-xs text-zinc-500">{s.prob_up.toFixed(0)}% chance up</div>
                 </div>
+                <div className="hidden w-24 text-right font-medium text-zinc-300 md:block">
+                  {s.expected_range_pct == null ? "—" : `${s.expected_range_pct.toFixed(1)}%`}
+                </div>
                 <div className={`hidden w-20 text-right font-medium sm:block ${s.already_moved_pct == null ? "text-zinc-600" : s.already_moved_pct >= 0 ? "text-emerald-400" : "text-red-400"}`}>
-                  {s.already_moved_pct == null ? "—" : signedPct(s.already_moved_pct)}
+                  {s.already_moved_pct == null ? "—" : signedPct(s.already_moved_pct, 2)}
                 </div>
                 <div className="w-28 text-right">
                   <ActionBadge action={actionOf(s)} />
@@ -683,6 +759,22 @@ export default function Index() {
                 {data.model.expected_change?.naive_mae_pct != null && (
                   <> vs ±{data.model.expected_change.naive_mae_pct.toFixed(2)}%
                   for always predicting 0%</>
+                )}.
+              </p>
+            )}
+            {data.model.expected_range && (
+              <p>
+                Expected-range backtest (last year, unseen): the predicted
+                daily high-low range was off by ±
+                {data.model.expected_range.mae_pct.toFixed(2)}% on average
+                {data.model.expected_range.naive_mae_pct != null && (
+                  <> vs ±{data.model.expected_range.naive_mae_pct.toFixed(2)}%
+                  for always guessing the average range</>
+                )}
+                {data.model.expected_range.band_close_coverage_pct != null && (
+                  <>. The closing price landed inside the shown band{" "}
+                  {data.model.expected_range.band_close_coverage_pct.toFixed(0)}%
+                  of days</>
                 )}.
               </p>
             )}
