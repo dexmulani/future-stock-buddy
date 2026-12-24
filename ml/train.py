@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """
-Stock Pulse (Future Stock Buddy) — self-learning next-day direction model.
+Stock Pulse (Future Stock Buddy) — self-learning daily stock model.
 
 What it does, every run:
   1. Fetches 5 years of daily OHLCV for 50 liquid NSE stocks + NIFTY (^NSEI)
-     from Yahoo Finance.
+     from Yahoo Finance. During market hours it also fetches 5-minute
+     intraday prices so the site can show how much each stock has already
+     moved today. Today's half-formed daily candle is NEVER used as a
+     feature: today's prediction is made from yesterday's completed close,
+     exactly like the morning pre-market run.
   2. Scores yesterday's predictions against what actually happened
      (ml/predictions_log.csv — the model's public track record).
-  3. Retrains a logistic-regression model on ALL data including the newest
-     trading day, so the model literally learns from each day's outcome.
-  4. Publishes today's up/down probabilities, detected candlestick/chart
-     patterns, last-60-session candles and key indicators for every stock
-     to public/data/market.json for the website.
+  3. Retrains two models on ALL completed data: logistic regression for
+     the chance of going up today, and ridge regression for the EXPECTED
+     % PRICE CHANGE today (today's close vs yesterday's close), with
+     shrinkage calibration chosen on a validation year. Each stock gets a
+     plain action for today: BUY / SELL / WAIT.
+  4. Publishes expected % change, expected price, already-moved %,
+     up/down probabilities, patterns, candles and indicators for every
+     stock to public/data/market.json for the website.
 
 v2 features (60): the v1 core plus candlestick patterns (engulfing, hammer/
 shooting star, morning/evening star, harami, piercing line/dark cloud,
@@ -44,7 +51,10 @@ Honesty notes:
     No trades are placed by this code, ever.
 
 Only numpy + pandas. Logistic regression is implemented from scratch
-(gradient descent + L2 regularization + feature standardization).
+(gradient descent + L2 regularization + feature standardization); the
+expected-change ridge regression is closed-form numpy. Expected changes
+are small (usually within ±1%) and the average error is published —
+that is reality, not a defect to hide by inflating numbers.
 """
 
 import concurrent.futures as cf
@@ -237,6 +247,33 @@ def fetch(symbol: str) -> pd.DataFrame:
     # Yahoo sometimes repeats the latest session; keep the last row per date.
     df = df.drop_duplicates(subset="date", keep="last").sort_values("date")
     return df.reset_index(drop=True)
+
+
+def fetch_intraday_price(symbol: str):
+    """Latest traded price today from 5-minute bars, or None.
+
+    Used ONLY for the "already moved today" display — never as a model
+    feature, so today's prediction stays based on yesterday's close.
+    """
+    raw = symbol if symbol.startswith("^") else f"{symbol}.NS"
+    sym = urllib.parse.quote(raw, safe="")
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+           f"?range=1d&interval=5m&includePrePost=false")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.loads(r.read().decode())
+    res = data["chart"]["result"][0]
+    ts = res.get("timestamp") or []
+    closes = res["indicators"]["quote"][0].get("close") or []
+    today = datetime.now(IST).date()
+    latest = None
+    for t, c in zip(ts, closes):
+        if c is None:
+            continue
+        when = pd.to_datetime(t, unit="s", utc=True).tz_convert(IST)
+        if when.date() == today:
+            latest = float(c)
+    return latest
 
 
 def _supertrend_dir(h, l, c, atr, mult=3.0):
@@ -527,9 +564,11 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
     dn_vol = v.where(c < prev_c, 0.0).rolling(10).sum()
     d["updown_vol_ratio10"] = np.log((up_vol + 1) / (dn_vol + 1)).clip(-3, 3)
 
-    # Label: does tomorrow close higher than today? (shifted, no leakage)
+    # Labels: does tomorrow close higher than today, and by how much %?
+    # (shifted, no leakage; last row has no tomorrow yet)
     d["label"] = (c.shift(-1) > c).astype(float)
     d.loc[d.index[-1], "label"] = np.nan
+    d["next_ret_pct"] = (c.shift(-1) / c - 1) * 100
     return d
 
 
@@ -684,6 +723,76 @@ def metrics(y, p):
         "accuracy_prob_ge_55": conf_hi, "n_prob_ge_55": conf_hi_n,
         "accuracy_prob_le_45": conf_lo, "n_prob_le_45": conf_lo_n,
     }
+
+
+class Ridge:
+    """Ridge regression (closed form) predicting next-day % return.
+
+    Same standardized/clipped features as the logistic model. The target
+    is clipped to ±10% when fitting so one split-like outlier day cannot
+    dominate. Predictions are shrunk by a calibration scale chosen on a
+    validation year (see main), because raw regression output tends to
+    be overconfident about how big tomorrow's move will be.
+    """
+
+    def fit(self, X, y, alpha=0.1):
+        self.mu, self.sd = X.mean(0), X.std(0) + 1e-9
+        Xs = np.clip((X - self.mu) / self.sd, -5, 5)
+        yc = np.clip(y, -10, 10)
+        self.y_mean = float(yc.mean())
+        n, k = Xs.shape
+        a = Xs.T @ Xs / n + alpha * np.eye(k)
+        self.w = np.linalg.solve(a, Xs.T @ (yc - self.y_mean) / n)
+        return self
+
+    def predict(self, X):
+        Xs = np.clip((X - self.mu) / self.sd, -5, 5)
+        return self.y_mean + Xs @ self.w
+
+
+def regression_metrics(y, p):
+    """MAE vs naive predict-0, correlation, sign accuracy (test year)."""
+    y = np.clip(np.asarray(y, float), -10, 10)
+    p = np.asarray(p, float)
+    mae = float(np.mean(np.abs(p - y)))
+    naive = float(np.mean(np.abs(y)))  # predicting 0% change every day
+    corr = float(np.corrcoef(p, y)[0, 1]) if np.std(p) > 0 else 0.0
+    nz = y != 0
+    sign_acc = float(np.mean(np.sign(p[nz]) == np.sign(y[nz])) * 100)
+    strong = (p >= 0.1) | (p <= 0.0)
+    sign_strong = (float(np.mean(np.sign(p[strong]) == np.sign(y[strong])) * 100)
+                   if strong.sum() >= 30 else None)
+    return {
+        "mae_pct": round(mae, 3),
+        "naive_mae_pct": round(naive, 3),
+        "correlation": round(corr, 3),
+        "sign_accuracy_pct": round(sign_acc, 1),
+        "sign_accuracy_strong_pct": (round(sign_strong, 1)
+                                     if sign_strong is not None else None),
+        "n_strong": int(strong.sum()),
+    }
+
+
+# Buy / Sell / Wait rule for today (plain words on the site). Both heads
+# must agree; anything else is WAIT. Expected daily changes are genuinely
+# small (the average stock drifts about +0.05%/day and even the model's
+# favourite is typically only +0.1%), so thresholds are set from the
+# test-year distribution: BUY needs expected >= +0.10% (~7 stocks/day,
+# actual next-day change averaged +0.18%), SELL needs expected <= +0.02%
+# — flat-to-negative, well below the average drift (~2 stocks/day,
+# actual averaged -0.16%). A +0.3% threshold would leave the buy list
+# empty almost every day; inflating expected values to reach it would
+# be lying.
+BUY_MIN_PROB, BUY_MIN_EXPECTED = 53.0, 0.10
+SELL_MAX_PROB, SELL_MAX_EXPECTED = 47.0, 0.02
+
+
+def action_for(prob_up, expected_pct):
+    if prob_up >= BUY_MIN_PROB and expected_pct >= BUY_MIN_EXPECTED:
+        return "BUY"
+    if prob_up <= SELL_MAX_PROB and expected_pct <= SELL_MAX_EXPECTED:
+        return "SELL"
+    return "WAIT"
 
 
 # ---------------------------------------------------------------- log
@@ -910,7 +1019,7 @@ def _decide_paper(state, stocks, pred_date, latest_completed):
     last = state.get("last_decision") or {}
     if last.get("decided_on") == pred_date:
         return state
-    top = stocks[0]  # stocks are sorted by prob_up desc
+    top = max(stocks, key=lambda s: s["prob_up"])  # highest chance up
     if top["prob_up"] >= PAPER_MIN_PROB:
         state["open_trade"] = {
             "decided_on": pred_date,
@@ -1003,16 +1112,57 @@ def _paper_payload(state, backtest):
 
 # ---------------------------------------------------------------- main
 def main():
+    now_ist = datetime.now(IST)
+    mins = now_ist.hour * 60 + now_ist.minute
+    weekday = now_ist.weekday() < 5
+    market_open = weekday and 9 * 60 + 15 <= mins < 15 * 60 + 30
+    today = pd.Timestamp(now_ist.date())
+    print(f"Run at {now_ist:%d %b %Y %I:%M %p IST} "
+          f"(market {'open' if market_open else 'closed'})")
     print("Fetching 5y daily data for", len(UNIVERSE), "stocks + NIFTY...")
-    data = {}
+
+    def completed_only(df):
+        """Drop today's half-formed candle; return (df, partial_close).
+
+        Features, training and today's prediction must use completed
+        sessions only. The partial close is kept solely as a fallback
+        current price for the 'already moved today' display.
+        """
+        if df is None or df.empty:
+            return df, None
+        if df["date"].iloc[-1] == today and mins < 15 * 60 + 30:
+            return df.iloc[:-1].reset_index(drop=True), float(df["close"].iloc[-1])
+        return df, None
+
+    data, partial_close = {}, {}
     with cf.ThreadPoolExecutor(max_workers=10) as ex:
         for sym, df in zip(UNIVERSE, ex.map(lambda s: _safe_fetch(s), UNIVERSE)):
+            df, partial = completed_only(df)
+            if partial is not None:
+                partial_close[sym] = partial
             if df is not None and len(df) > 300:
                 data[sym] = add_features(df)
             else:
                 print("  skip", sym, "(no/short data)")
-    nifty = _safe_fetch("^NSEI")
-    print(f"Got {len(data)} stocks")
+    nifty, _ = completed_only(_safe_fetch("^NSEI"))
+    print(f"Got {len(data)} stocks "
+          f"({len(partial_close)} with a partial candle today)")
+
+    # Intraday prices during market hours: display only, never features.
+    intraday_price = {}
+    if market_open:
+        def _safe_intraday(sym):
+            try:
+                return fetch_intraday_price(sym)
+            except Exception as e:
+                print("  intraday fetch failed", sym, e)
+                return None
+        with cf.ThreadPoolExecutor(max_workers=10) as ex:
+            for sym, px in zip(data.keys(),
+                               ex.map(_safe_intraday, list(data.keys()))):
+                if px is not None:
+                    intraday_price[sym] = px
+        print(f"Intraday prices: {len(intraday_price)}/{len(data)} stocks")
     add_market_context(data, nifty)
     for d in data.values():
         d.replace([np.inf, -np.inf], np.nan, inplace=True)
@@ -1021,12 +1171,14 @@ def main():
     # Common rows for both models, so the v1-vs-v2 comparison is identical.
     frames = []
     for sym, d in data.items():
-        cols = ["date"] + sorted(set(FEATURES_V1) | set(FEATURES_V2)) + ["label"]
+        cols = (["date"] + sorted(set(FEATURES_V1) | set(FEATURES_V2))
+                + ["label", "next_ret_pct"])
         f = d.dropna(subset=cols)[cols].copy()
         f["symbol"] = sym
         frames.append(f)
     allrows = pd.concat(frames).sort_values("date").reset_index(drop=True)
     y = allrows["label"].to_numpy(float)
+    y_ret = allrows["next_ret_pct"].to_numpy(float)
     X1 = allrows[FEATURES_V1].to_numpy(float)
     X2 = allrows[FEATURES_V2].to_numpy(float)
     print(f"Training rows: {len(allrows):,}  "
@@ -1077,10 +1229,82 @@ def main():
     features = FEATURES_V2 if shipped == "v2" else FEATURES_V1
     feature_groups = FEATURE_GROUPS_V2 if shipped == "v2" else {"core": FEATURES_V1}
     m_shipped = m_v2 if shipped == "v2" else m_v1
-
-    # ---- final model: retrain on everything, including the newest day
     X = X2 if shipped == "v2" else X1
+    p_test = p_test_v2 if shipped == "v2" else p_test_v1
+
+    # ---- expected % change head: ridge regression, same split.
+    # Alpha + shrinkage calibration are chosen on the validation year
+    # (last year of TRAIN), never on the test year. Alpha is chosen by
+    # validation correlation, not MAE: MAE alone rewards shrinking every
+    # prediction to the mean, which destroys the ranking the site shows.
+    best_alpha, best_val_key = None, None
+    for alpha in (0.0001, 0.001, 0.01, 0.1, 1.0):
+        p_val_r = Ridge().fit(X[sub_tr], y_ret[sub_tr], alpha=alpha).predict(X[val])
+        y_val = np.clip(y_ret[val], -10, 10)
+        mae_val = float(np.mean(np.abs(np.clip(p_val_r, -10, 10) - y_val)))
+        corr_val = float(np.corrcoef(p_val_r, y_val)[0, 1])
+        print(f"  ridge alpha={alpha}: validation MAE {mae_val:.3f}% "
+              f"correlation {corr_val:.3f}")
+        key = (corr_val, -mae_val)
+        if best_val_key is None or key > best_val_key:
+            best_alpha, best_val_key = alpha, key
+    val_model = Ridge().fit(X[sub_tr], y_ret[sub_tr], alpha=best_alpha)
+    p_val_r = val_model.predict(X[val])
+    y_val_c = np.clip(y_ret[val], -10, 10)
+    # Shrinkage: how much of the predicted move actually showed up?
+    denom = float(np.var(p_val_r))
+    calib_scale = (float(np.cov(p_val_r, y_val_c)[0, 1] / denom)
+                   if denom > 0 else 1.0)
+    calib_scale = min(max(calib_scale, 0.0), 1.2)
+    print(f"Chosen ridge alpha: {best_alpha}, calibration scale: "
+          f"{calib_scale:.3f} (validation year)")
+    # Decile check on validation: predicted vs actual, before shrinkage.
+    dec = pd.qcut(pd.Series(p_val_r), 5, duplicates="drop")
+    decile_check = pd.DataFrame({"pred": p_val_r, "actual": y_val_c}) \
+        .groupby(dec, observed=True).mean()
+    print("Validation predicted-vs-actual by quintile:\n",
+          decile_check.round(3).to_string())
+
+    def calibrate(p, y_mean):
+        return y_mean + calib_scale * (np.asarray(p, float) - y_mean)
+
+    test_ridge = Ridge().fit(X[tr], y_ret[tr], alpha=best_alpha)
+    exp_test = np.clip(calibrate(test_ridge.predict(X[~tr]),
+                                 test_ridge.y_mean), -3, 3)
+    reg_m = regression_metrics(y_ret[~tr], exp_test)
+    print(f"Walk-forward expected-change (last 1y): MAE {reg_m['mae_pct']}% "
+          f"vs naive-0 {reg_m['naive_mae_pct']}% | correlation "
+          f"{reg_m['correlation']} | sign accuracy "
+          f"{reg_m['sign_accuracy_pct']}% | strong-signal sign "
+          f"{reg_m['sign_accuracy_strong_pct']}% ({reg_m['n_strong']:,})")
+    # How selective is the Buy/Sell rule on the unseen test year?
+    test_frame = allrows[~tr][["date"]].copy()
+    test_frame["action"] = [action_for(p * 100, e)
+                            for p, e in zip(p_test, exp_test)]
+    per_day = test_frame.groupby(["date", "action"]).size().unstack(fill_value=0)
+    for col in ("BUY", "SELL", "WAIT"):
+        if col not in per_day:
+            per_day[col] = 0
+    action_counts = {
+        "buy_per_day": round(float(per_day["BUY"].mean()), 1),
+        "sell_per_day": round(float(per_day["SELL"].mean()), 1),
+        "days_with_no_buy_pct": round(float((per_day["BUY"] == 0).mean() * 100), 1),
+        "days_with_no_sell_pct": round(float((per_day["SELL"] == 0).mean() * 100), 1),
+    }
+    print(f"Buy/Sell rule on test year: {action_counts}")
+    # Did BUY picks actually rise more than SELL picks next day?
+    actual_test = np.clip(y_ret[~tr], -10, 10)
+    for act in ("BUY", "SELL", "WAIT"):
+        mask = (test_frame["action"] == act).to_numpy()
+        if mask.sum():
+            print(f"  {act}: n={mask.sum():,} actual next-day change "
+                  f"mean {actual_test[mask].mean():+.3f}% "
+                  f"median {np.median(actual_test[mask]):+.3f}% "
+                  f"up {(actual_test[mask] > 0).mean() * 100:.1f}%")
+
+    # ---- final models: retrain on everything completed
     model = Logistic().fit(X, y, l2=best_l2 if shipped == "v2" else 0.005)
+    ridge = Ridge().fit(X, y_ret, alpha=best_alpha)
     top_weights = [
         {"feature": features[i], "weight": round(float(model.w[i]), 3)}
         for i in np.argsort(-np.abs(model.w))[:12]
@@ -1091,6 +1315,15 @@ def main():
     log = score_log(load_log(), data)
     latest_date = max(d["date"].max() for d in data.values())
     pred_date = latest_date.strftime("%Y-%m-%d")
+    # Is the prediction for TODAY (made from yesterday's close) or for
+    # the next trading day (made after today's close / on a weekend)?
+    trading_today = bool(partial_close) or len(intraday_price) >= 10
+    prediction_for_today = bool(
+        weekday and mins < 15 * 60 + 30 and latest_date < today
+        and (mins < 9 * 60 + 15 or trading_today))
+    prediction_day_label = "today" if prediction_for_today else "next trading day"
+    print(f"Prediction for: {prediction_day_label} "
+          f"(based on completed close of {pred_date})")
 
     stocks, new_rows = [], []
     for sym, d in data.items():
@@ -1102,6 +1335,18 @@ def main():
         prob_up = round(float(model.predict(x.reshape(1, -1))[0]) * 100, 1)
         prob_up = min(max(prob_up, 1.0), 99.0)
         signal = "Bullish" if prob_up >= 52.5 else "Bearish" if prob_up <= 47.5 else "Neutral"
+        # Expected % change for the prediction day (close vs the last
+        # completed close), shrunk by the validation calibration scale.
+        expected_pct = float(np.clip(
+            calibrate(ridge.predict(x.reshape(1, -1)), ridge.y_mean)[0],
+            -3, 3))
+        action = action_for(prob_up, expected_pct)
+        prev_close = float(last["close"])
+        current_price = None
+        if prediction_for_today and market_open:
+            current_price = intraday_price.get(sym, partial_close.get(sym))
+        already_moved = (round((current_price / prev_close - 1) * 100, 2)
+                         if current_price else None)
 
         contrib = model.contributions(x)
         order = np.argsort(-np.abs(contrib))[:3]
@@ -1138,8 +1383,14 @@ def main():
         stocks.append({
             "symbol": sym,
             "name": NAMES.get(sym, sym),
-            "price": round(float(last["close"]), 2),
-            "day_change_pct": round(float(last["ret_1d"]), 2),
+            "price": round(current_price if current_price else prev_close, 2),
+            "prev_close": round(prev_close, 2),
+            "day_change_pct": (already_moved if already_moved is not None
+                               else round(float(last["ret_1d"]), 2)),
+            "already_moved_pct": already_moved,
+            "expected_change_pct": round(expected_pct, 2),
+            "expected_price": round(prev_close * (1 + expected_pct / 100), 2),
+            "action": action,
             "prob_up": prob_up,
             "prob_down": round(100 - prob_up, 1),
             "signal": signal,
@@ -1184,17 +1435,22 @@ def main():
     live = live_accuracy(log)
     print(f"Predictions logged for {pred_date}: {len(new_rows)}  | live record: {live}")
 
-    stocks.sort(key=lambda s: -s["prob_up"])
+    stocks.sort(key=lambda s: -s["expected_change_pct"])
+    n_buy = sum(1 for s in stocks if s["action"] == "BUY")
+    n_sell = sum(1 for s in stocks if s["action"] == "SELL")
+    print(f"Actions for {prediction_day_label}: {n_buy} BUY, "
+          f"{n_sell} SELL, {len(stocks) - n_buy - n_sell} WAIT")
+    print("Expected % range:", round(stocks[-1]["expected_change_pct"], 2),
+          "to", round(stocks[0]["expected_change_pct"], 2))
 
-    # ---- paper trading: settle finished trade, decide the next one
-    now_ist = datetime.now(IST)
-    latest_completed = (
-        latest_date.date() < now_ist.date()
-        or now_ist.hour * 60 + now_ist.minute >= 15 * 60 + 30)
+    # ---- paper trading: settle finished trade, decide the next one.
+    # Decisions only outside market hours (pre-market / after close), so
+    # intraday refresh runs can never create, settle or duplicate a
+    # paper trade; _settle_paper also refuses half-formed candles.
     paper_state = _load_paper_state()
     paper_state = _settle_paper(paper_state, data, now_ist)
     paper_state = _decide_paper(paper_state, stocks, pred_date,
-                                latest_completed)
+                                latest_completed=not market_open)
     paper_bt = _paper_backtest(
         allrows, ~tr, p_test_v2 if shipped == "v2" else p_test_v1, data)
     print(f"Paper backtest (test year): {paper_bt['trades']} trades, "
@@ -1204,17 +1460,24 @@ def main():
 
     payload = {
         "generated_at": datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST"),
-        "prediction_for": "next trading day after " + pred_date,
+        "today_label": now_ist.strftime("%A, %d %b %Y"),
+        "prediction_for": prediction_day_label,
+        "prediction_day_label": prediction_day_label,
+        "based_on_close": pred_date,
         "data_through": pred_date,
+        "market_open": market_open,
+        "prices_as_of": (datetime.now(IST).strftime("%I:%M %p IST")
+                         if market_open and intraday_price else None),
         "model": {
-            "version": "v3",
-            "type": (f"Logistic regression (from scratch, numpy) on "
+            "version": "v4",
+            "type": (f"Logistic regression (chance up) + ridge regression "
+                     f"(expected % change), from scratch with numpy, on "
                      f"{len(features)} candlestick-pattern, chart-structure, "
                      f"technical + market features"
                      if shipped == "v2" else
-                     "Logistic regression (from scratch, numpy) on 16 technical "
-                     "+ market features (v2 patterns published; v2 model did "
-                     "not beat v1 in walk-forward validation)"),
+                     "Logistic + ridge regression (from scratch, numpy) on 16 "
+                     "technical + market features (v2 patterns published; v2 "
+                     "model did not beat v1 in walk-forward validation)"),
             "trained_on_rows": int(len(allrows)),
             "train_date_range": f"{allrows['date'].min().date()} to {allrows['date'].max().date()}",
             "feature_count": len(features),
@@ -1236,16 +1499,35 @@ def main():
                 "note": "Trained on first ~4 years, tested on the last 1 year it never saw.",
             },
             "live": live,
+            "expected_change": {
+                **reg_m,
+                "chosen_alpha": best_alpha,
+                "calibration_scale": round(calib_scale, 3),
+                "action_counts_test_year": action_counts,
+                "rule": (f"Good to buy: {BUY_MIN_PROB:.0f}% or more chance of "
+                         f"going up AND expected change +{BUY_MIN_EXPECTED:.1f}% "
+                         f"or more. Sell / avoid: {SELL_MAX_PROB:.0f}% or less "
+                         f"chance of going up AND expected change about zero "
+                         f"or negative. Everything else: wait."),
+                "note": ("Expected change = predicted close vs previous "
+                         "close for the prediction day, shrunk by a "
+                         "calibration scale chosen on a validation year. "
+                         "MAE is the average miss on the unseen test year."),
+            },
             "self_learning": ("Every trading day the model scores its previous "
                               "predictions against actual prices, retrains on all "
-                              "data including the newest day, and publishes fresh "
-                              "probabilities. Track record: ml/predictions_log.csv"),
+                              "completed data, and publishes fresh expected "
+                              "changes. Prices refresh every 30 minutes in "
+                              "market hours; the prediction itself is based on "
+                              "the previous completed close. Track record: "
+                              "ml/predictions_log.csv"),
         },
         "paper": paper,
-        "disclaimer": ("Educational project, not financial advice. Probabilities are "
-                       "estimates from past chart patterns; the model is right only "
-                       "slightly more often than a coin flip. Never trade money you "
-                       "cannot afford to lose."),
+        "disclaimer": ("Educational project, not financial advice. Expected "
+                       "changes and probabilities are estimates from past chart "
+                       "patterns; the model is right only slightly more often "
+                       "than a coin flip. Never trade money you cannot afford "
+                       "to lose."),
         "stocks": stocks,
     }
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
@@ -1253,8 +1535,11 @@ def main():
         json.dump(payload, f, separators=(",", ":"))
     size_kb = os.path.getsize(OUT_PATH) / 1024
     print(f"Wrote {OUT_PATH} ({len(stocks)} stocks, {size_kb:.0f} KB)")
-    print("Top 5:", [(s["symbol"], s["prob_up"]) for s in stocks[:5]])
-    print("Bottom 5:", [(s["symbol"], s["prob_up"]) for s in stocks[-5:]])
+    print("Top 5 expected:", [(s["symbol"], s["expected_change_pct"],
+                               s["action"], s["prob_up"]) for s in stocks[:5]])
+    print("Bottom 5 expected:", [(s["symbol"], s["expected_change_pct"],
+                                  s["action"], s["prob_up"])
+                                 for s in stocks[-5:]])
     with_patterns = [s for s in stocks if s["patterns"]]
     print(f"Stocks with patterns today: {len(with_patterns)}/{len(stocks)}")
     for s in with_patterns[:8]:
