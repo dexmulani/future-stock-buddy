@@ -5,8 +5,13 @@
 A self-learning machine-learning model that scans **50 liquid NSE stocks** and
 answers, in plain words: **which stocks look good to buy today, which are
 better to sell/avoid, and how much % change is expected in each price
-today** (e.g. "INFY — Good to buy, +0.1% expected today, ₹1,106 → about
-₹1,107, 55% chance up, already −2.0% today"). Prices refresh **every 30
+today** (e.g. "INFY — Good to buy, +0.13% expected today, ₹1,106 → about
+₹1,107; usually moves about 2.8% in a day, today likely between ₹1,092
+and ₹1,123; 55% chance up, already −1.98% today"). Expected changes are
+shown with **two decimals** so stocks visibly differ (+0.13% vs +0.11% vs
+−0.02%), and every stock also shows its **expected movement range** — how
+much it will likely move today, high to low — because the *size* of the
+move is genuinely predictable even when the exact closing % is not. Prices refresh **every 30
 minutes in market hours**; the expected change is the morning view, based
 on yesterday's completed close. The site is deliberately **minimalist**:
 buy list, sell list, a live **paper-trading** test with fake money, and a
@@ -47,9 +52,13 @@ site shows its "Updated" time.
 
 ## 🤖 The model
 
-- **Algorithms (two heads, same features):** logistic regression for the
-  **chance of going up today**, and ridge regression (closed-form) for the
-  **expected % price change today** (today's close vs yesterday's close).
+- **Algorithms (three outputs, same features):** logistic regression for
+  the **chance of going up today**, ridge regression (closed-form) for the
+  **expected % price change today** (today's close vs yesterday's close),
+  and an **expected movement range** estimator (today's high–low span as %
+  of yesterday's close; ATR-based, chosen and calibrated on a validation
+  year against true-range/range-20d alternatives). The site shows the
+  resulting price band: expected price ± half the expected range.
   Both implemented **from scratch** with NumPy — feature standardization,
   L2 regularization, no sklearn. Expected changes are shrunk by a
   calibration scale (0.26) chosen on a validation year, because raw
@@ -117,6 +126,13 @@ averaged **+0.18%** next day (52.4% up), SELL picks (1.9/day) averaged
 deliberately small (+0.1% for a favourite) rather than inflated to look
 exciting.
 
+**Expected-range estimator, same unseen test year:** predicted daily
+high–low range was off by **±0.70%** on average vs ±0.73% for always
+guessing the average range (correlation 0.28; mean actual range 2.12%).
+The closing price landed inside the shown band on **58%** of test days.
+Big stocks normally move 1–3% in a day — that range, not a fake-precise
+closing %, is the honest answer to "how much will it change today?"
+
 A small edge, honestly measured — that is what real daily-direction prediction
 looks like. Anyone claiming 80–90% accuracy on this task is leaking future
 data. The live track record on the site updates as predictions get scored.
@@ -151,14 +167,17 @@ React + TypeScript + Tailwind, deployed on GitHub Pages. Designed to be
 understood in 10 seconds, in plain words:
 
 - **Good to buy today / Better to sell-avoid today** — big cards with one
-  big number: the **expected % change today**, the expected closing price
-  in rupees, how much it has **already moved today**, the chance up, and
-  one plain sentence explaining why
+  big number: the **expected % change today** (two decimals), the expected
+  closing price in rupees, **how much it usually moves in a day** with
+  today's likely price band (₹low–₹high), how much it has **already moved
+  today**, the chance up, and one plain sentence explaining why
 - **Paper trading** — live fake-money balance, profit/loss, win rate,
   balance chart and recent trades (rules above)
 - **All 50 stocks** — one clean searchable list sorted by expected change,
-  with Buy / Sell / Wait filters
+  showing expected today %, usual daily move %, already moved today, and
+  Buy / Sell / Wait filters
 - **Stock detail** (tap any stock) — expected change + expected price,
+  expected range with a low–expected–high band visual (price-now marker),
   already-moved, chance up, candlestick chart, last week/month/year
   performance, patterns explained in plain words
 - **Honesty up front** — backtest accuracy in one line; everything technical
