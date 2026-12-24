@@ -1,15 +1,23 @@
 name: Daily self-learning model + deploy
 
-# The model learns every trading day:
+# The model learns every trading day and prices refresh intraday:
 #  - 03:15 UTC (8:45am IST, pre-market): score past predictions, retrain,
-#    publish today's probabilities.
+#    publish today's expected % changes + Buy/Sell/Wait.
+#  - Every 30 min in market hours (9:15am-3:15pm IST): refresh current
+#    prices and "already moved today", rebuild and redeploy the site.
+#    The prediction itself stays based on yesterday's completed close,
+#    and intraday runs never create/settle/duplicate paper trades.
 #  - 10:45 UTC (4:15pm IST, after close): score today's outcome, retrain
-#    including today's data, publish fresh probabilities for tomorrow.
+#    including today's data, publish fresh expectations for tomorrow.
 # Then the site is rebuilt and deployed to GitHub Pages.
+# Note: GitHub cron can run a few minutes late; the site shows the
+# "Updated HH:MM IST" time so freshness is always visible.
 
 on:
   schedule:
     - cron: "15 3 * * 1-5"
+    - cron: "45 3 * * 1-5"
+    - cron: "15,45 4-9 * * 1-5"
     - cron: "45 10 * * 1-5"
   workflow_dispatch:
   push:
@@ -50,7 +58,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No data changes to commit."
           else
-            git commit -m "Model update: scored predictions, retrained, fresh probabilities [skip ci]"
+            git commit -m "Model update: scored predictions, retrained, fresh expected changes [skip ci]"
             git push
           fi
 
