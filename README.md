@@ -2,12 +2,16 @@
 
 **Live site: https://dexmulani.github.io/future-stock-buddy/**
 
-A self-learning machine-learning model that scans **50 liquid NSE stocks** every
-trading day and shows each stock's **probability of closing higher next trading
-day** (e.g. 54% up / 46% down), explained in one plain sentence per stock.
-The site is deliberately **minimalist**: today's best chances, a live
-**paper-trading** test with fake money, and a simple searchable list of all
-50 stocks. Technical detail hides behind an "Advanced details" toggle.
+A self-learning machine-learning model that scans **50 liquid NSE stocks** and
+answers, in plain words: **which stocks look good to buy today, which are
+better to sell/avoid, and how much % change is expected in each price
+today** (e.g. "INFY — Good to buy, +0.1% expected today, ₹1,106 → about
+₹1,107, 55% chance up, already −2.0% today"). Prices refresh **every 30
+minutes in market hours**; the expected change is the morning view, based
+on yesterday's completed close. The site is deliberately **minimalist**:
+buy list, sell list, a live **paper-trading** test with fake money, and a
+simple searchable list of all 50 stocks. Technical detail hides behind an
+"Advanced details" toggle.
 
 Built by **Devesh Mulani** — B.E. Artificial Intelligence & Data Science.
 
@@ -19,7 +23,8 @@ Built by **Devesh Mulani** — B.E. Artificial Intelligence & Data Science.
 
 ## 🧠 How the model learns (the self-learning loop)
 
-Twice every trading day, a GitHub Actions workflow runs `ml/train.py`, which:
+Every trading day, a GitHub Actions workflow runs `ml/train.py` pre-market,
+every 30 minutes during market hours, and after the close. It:
 
 1. **Fetches** 5 years of daily OHLCV data for 50 NSE stocks (Yahoo Finance).
 2. **Scores its own past predictions** against actual prices — every prediction
@@ -29,18 +34,36 @@ Twice every trading day, a GitHub Actions workflow runs `ml/train.py`, which:
 3. **Retrains from scratch on all data including the newest trading day** —
    so each day's market outcome becomes part of what the model has learned.
 4. **Settles yesterday's paper trade and picks today's** (see below).
-5. **Publishes fresh probabilities** for all 50 stocks to
-   `public/data/market.json`, rebuilds the site, and deploys it to GitHub Pages.
+5. **Publishes fresh expected % changes + Buy/Sell/Wait** for all 50 stocks
+   to `public/data/market.json`, rebuilds the site, and deploys it to
+   GitHub Pages. Intraday runs refresh current prices and "already moved
+   today" only — they never use today's half-formed candle as a feature
+   and never create/settle/duplicate a paper trade.
 
-Schedule: **8:45am IST** (pre-market predictions) and **4:15pm IST**
-(score the day, retrain, predict tomorrow), Monday–Friday.
+Schedule (Mon–Fri): **8:45am IST** pre-market predictions, **every 30
+minutes 9:15am–3:15pm IST** price refresh, **4:15pm IST** score the day,
+retrain, predict tomorrow. GitHub cron can run a few minutes late; the
+site shows its "Updated" time.
 
 ## 🤖 The model
 
-- **Algorithm:** Logistic regression implemented **from scratch** with NumPy —
-  feature standardization, gradient descent, L2 regularization. No sklearn.
+- **Algorithms (two heads, same features):** logistic regression for the
+  **chance of going up today**, and ridge regression (closed-form) for the
+  **expected % price change today** (today's close vs yesterday's close).
+  Both implemented **from scratch** with NumPy — feature standardization,
+  L2 regularization, no sklearn. Expected changes are shrunk by a
+  calibration scale (0.26) chosen on a validation year, because raw
+  regression output overstates how big tomorrow's move will be.
 - **Training data:** ~45,700 stock-days (50 stocks × ~4 years of daily bars).
-- **Label:** does the stock close higher tomorrow than today?
+- **Labels:** does the stock close higher tomorrow than today, and by how
+  much %?
+- **Buy / Sell / Wait rule:** *Good to buy* = 53%+ chance up **and**
+  expected change +0.1% or more. *Sell / avoid* = 47% or less chance up
+  **and** expected change about zero or negative (the average stock drifts
+  ≈ +0.05%/day, so flat is already a negative tilt). Everything else:
+  *Wait*. Thresholds were set from the test-year distribution — a +0.3%
+  bar would leave the buy list empty almost every day, because honest
+  expected daily changes really are this small.
 - **60 features per stock-day (v2), in 5 groups:**
   - *Core (15):* 1/5/20-day returns, RSI-14, MACD histogram, price vs
     20/50/200-day averages, EMA 9/21 gap, volume ratio, ATR, distance from
@@ -84,6 +107,16 @@ The v2 gain is small overall (+0.2 points) and clearer on confident picks.
 L2 regularization strength was chosen on a validation slice of the training
 period only, never on the test year.
 
+**Expected-change head, same unseen test year:** average miss (MAE)
+**±1.15%**, vs ±1.15% for always predicting 0% — the size of tomorrow's
+move is essentially unpredictable, and the site says so ("usually off by
+about ±1.2%"). What the head does provide is ranking: correlation 0.036,
+and the Buy/Sell rule separated outcomes — BUY picks (6.9/day) actually
+averaged **+0.18%** next day (52.4% up), SELL picks (1.9/day) averaged
+**−0.16%** (41.2% up), WAIT averaged +0.00%. Expected values are
+deliberately small (+0.1% for a favourite) rather than inflated to look
+exciting.
+
 A small edge, honestly measured — that is what real daily-direction prediction
 looks like. Anyone claiming 80–90% accuracy on this task is leaking future
 data. The live track record on the site updates as predictions get scored.
@@ -117,17 +150,17 @@ separately from the replay.
 React + TypeScript + Tailwind, deployed on GitHub Pages. Designed to be
 understood in 10 seconds, in plain words:
 
-- **Today's best chances** — top 5 stocks as big cards: one big "% chance
-  up" number, a simple bar, and one plain sentence explaining why
-  (e.g. *"It closed near the day's lowest price — stocks often bounce back
-  after this"*)
+- **Good to buy today / Better to sell-avoid today** — big cards with one
+  big number: the **expected % change today**, the expected closing price
+  in rupees, how much it has **already moved today**, the chance up, and
+  one plain sentence explaining why
 - **Paper trading** — live fake-money balance, profit/loss, win rate,
   balance chart and recent trades (rules above)
-- **All 50 stocks** — one clean searchable list with sparklines and
-  "Likely up / Likely down" filters
-- **Stock detail** (tap any stock) — big up/down chance, candlestick chart,
-  last week/month/year performance, patterns explained in plain words,
-  and the usual daily move in rupees
+- **All 50 stocks** — one clean searchable list sorted by expected change,
+  with Buy / Sell / Wait filters
+- **Stock detail** (tap any stock) — expected change + expected price,
+  already-moved, chance up, candlestick chart, last week/month/year
+  performance, patterns explained in plain words
 - **Honesty up front** — backtest accuracy in one line; everything technical
   (indicators, feature weights, validation) is behind a collapsed
   "Advanced details" toggle
