@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Search, X } from "lucide-react";
 
-/* Stock Pulse v3 — minimalist.
-   One idea per section, plain words, big numbers.
-   Technical detail lives behind "Advanced details", closed by default. */
+/* Stock Pulse v4 — minimalist, plain words, big numbers.
+   The big number is the EXPECTED % PRICE CHANGE for today (or the next
+   trading day), with a clear Good to buy / Sell-avoid / Wait badge.
+   Chance-up is secondary. Technical detail lives behind
+   "Advanced details", closed by default. */
 
 type Candle = { d: string; o: number; h: number; l: number; c: number };
 
@@ -11,7 +13,12 @@ type Stock = {
   symbol: string;
   name: string;
   price: number;
+  prev_close?: number;
   day_change_pct: number;
+  already_moved_pct?: number | null;
+  expected_change_pct?: number;
+  expected_price?: number;
+  action?: "BUY" | "SELL" | "WAIT";
   prob_up: number;
   prob_down?: number;
   expected_move_pct: number;
@@ -61,7 +68,11 @@ type Paper = {
 
 type Data = {
   generated_at: string;
+  today_label?: string;
   prediction_for?: string;
+  prediction_day_label?: string;
+  based_on_close?: string;
+  prices_as_of?: string | null;
   disclaimer?: string;
   paper?: Paper;
   model: {
@@ -70,6 +81,12 @@ type Data = {
     trained_on_rows?: number;
     top_weights?: { feature: string; weight: number }[];
     walk_forward?: { accuracy_pct: number; always_up_base_rate_pct?: number };
+    expected_change?: {
+      mae_pct: number;
+      naive_mae_pct?: number;
+      correlation?: number;
+      rule?: string;
+    };
     live?: { scored: number; overall_pct: number | null };
   };
   stocks: Stock[];
@@ -113,6 +130,39 @@ const inr = (n: number) =>
 const signedInr = (n: number) => (n >= 0 ? "+" : "−") + inr(Math.abs(n));
 const signedPct = (n: number | null | undefined) =>
   n == null ? "—" : `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
+
+/* Expected change is small by nature (usually ±0.1%), so show 2 decimals
+   when 1 decimal would round the signal away to +0.0%. */
+const expectedPct = (n: number | null | undefined) => {
+  if (n == null) return "—";
+  const digits = Math.abs(n) < 0.05 && n !== 0 ? 2 : 1;
+  return `${n >= 0 ? "+" : ""}${n.toFixed(digits)}%`;
+};
+
+type Action = "BUY" | "SELL" | "WAIT";
+const actionOf = (s: Stock): Action =>
+  s.action ??
+  (s.prob_up >= 53 ? "BUY" : s.prob_up <= 47 ? "SELL" : "WAIT");
+
+const ACTION_LABEL: Record<Action, string> = {
+  BUY: "Good to buy",
+  SELL: "Sell / avoid",
+  WAIT: "Wait",
+};
+
+function ActionBadge({ action }: { action: Action }) {
+  const cls =
+    action === "BUY"
+      ? "bg-emerald-500/15 text-emerald-300"
+      : action === "SELL"
+        ? "bg-red-500/15 text-red-300"
+        : "bg-zinc-800 text-zinc-400";
+  return (
+    <span className={`inline-block rounded-full px-3 py-1 text-sm font-semibold ${cls}`}>
+      {ACTION_LABEL[action]}
+    </span>
+  );
+}
 
 function marketOpenNow(): boolean {
   const ist = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
@@ -231,7 +281,48 @@ function Stat({ label, value, tone, big }: {
   );
 }
 
-function Detail({ stock: s, onClose }: { stock: Stock; onClose: () => void }) {
+function ActionCard({ stock: s, dayLabel, onSelect }: {
+  stock: Stock; dayLabel: string; onSelect: (s: Stock) => void;
+}) {
+  const action = actionOf(s);
+  const exp = s.expected_change_pct ?? 0;
+  return (
+    <button onClick={() => onSelect(s)}
+      className={`rounded-3xl bg-zinc-900 p-6 text-left ring-1 ring-zinc-800 transition ${action === "BUY" ? "hover:ring-emerald-500/50" : "hover:ring-red-500/50"}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="text-xl font-bold">{s.symbol}</div>
+          <div className="text-sm text-zinc-500">{s.name}</div>
+        </div>
+        <ActionBadge action={action} />
+      </div>
+      <div className={`mt-5 text-5xl font-bold ${exp >= 0 ? "text-emerald-400" : "text-red-400"}`}>
+        {expectedPct(s.expected_change_pct)}
+      </div>
+      <div className="mt-1 text-sm text-zinc-500">
+        expected change {dayLabel}
+        {s.prev_close != null && s.expected_price != null && (
+          <> · {inr(s.prev_close)} → about {inr(s.expected_price)}</>
+        )}
+      </div>
+      <p className="mt-4 text-[15px] leading-relaxed text-zinc-300">
+        {s.plain_reason ?? "A mix of chart signals."}
+      </p>
+      <p className="mt-3 text-sm text-zinc-500">
+        {s.prob_up.toFixed(0)}% chance up · now {inr(s.price)}
+        {s.already_moved_pct != null && (
+          <span className={s.already_moved_pct >= 0 ? "text-emerald-400" : "text-red-400"}>
+            {" "}· already {signedPct(s.already_moved_pct)} today
+          </span>
+        )}
+      </p>
+    </button>
+  );
+}
+
+function Detail({ stock: s, dayLabel, onClose }: {
+  stock: Stock; dayLabel: string; onClose: () => void;
+}) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
@@ -245,10 +336,12 @@ function Detail({ stock: s, onClose }: { stock: Stock; onClose: () => void }) {
         <div className="flex items-start justify-between">
           <div>
             <h3 className="text-3xl font-bold">{s.symbol}</h3>
-            <p className="text-zinc-500">{s.name} · {inr(s.price)}{" "}
-              <span className={s.day_change_pct >= 0 ? "text-emerald-400" : "text-red-400"}>
-                {signedPct(s.day_change_pct)} today
-              </span>
+            <p className="text-zinc-500">{s.name} · now {inr(s.price)}
+              {s.already_moved_pct != null && (
+                <span className={s.already_moved_pct >= 0 ? "text-emerald-400" : "text-red-400"}>
+                  {" "}({signedPct(s.already_moved_pct)} already today)
+                </span>
+              )}
             </p>
           </div>
           <button onClick={onClose} aria-label="Close"
@@ -257,19 +350,34 @@ function Detail({ stock: s, onClose }: { stock: Stock; onClose: () => void }) {
           </button>
         </div>
 
-        <div className="mt-8 flex items-end justify-between">
-          <div>
-            <div className="text-6xl font-bold text-emerald-400">{s.prob_up.toFixed(0)}%</div>
-            <div className="mt-1 text-zinc-500">chance it goes up next trading day</div>
-          </div>
-          <div className="text-right">
-            <div className="text-2xl font-semibold text-red-400">
-              {(s.prob_down ?? 100 - s.prob_up).toFixed(0)}%
+        <div className="mt-8">
+          <ActionBadge action={actionOf(s)} />
+          <div className="mt-4 flex items-end justify-between">
+            <div>
+              <div className={`text-6xl font-bold ${(s.expected_change_pct ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}`}>
+                {expectedPct(s.expected_change_pct)}
+              </div>
+              <div className="mt-1 text-zinc-500">
+                expected change {dayLabel}
+                {s.prev_close != null && s.expected_price != null && (
+                  <> — {inr(s.prev_close)} yesterday → about {inr(s.expected_price)} at close</>
+                )}
+              </div>
             </div>
-            <div className="text-sm text-zinc-500">chance down</div>
+            <div className="text-right">
+              <div className="text-2xl font-semibold">{s.prob_up.toFixed(0)}%</div>
+              <div className="text-sm text-zinc-500">chance it goes up</div>
+            </div>
           </div>
+          <div className="mt-4"><ChanceBar prob={s.prob_up} /></div>
+          {s.already_moved_pct != null && (
+            <p className="mt-3 text-zinc-400">
+              Already {signedPct(s.already_moved_pct)} today. The expected
+              change above is the morning view for the full day, compared
+              with yesterday's close.
+            </p>
+          )}
         </div>
-        <div className="mt-4"><ChanceBar prob={s.prob_up} /></div>
         <p className="mt-4 text-lg leading-relaxed text-zinc-200">
           {s.plain_reason ?? "A mix of chart signals."}
         </p>
@@ -325,7 +433,7 @@ export default function Index() {
   const [data, setData] = useState<Data | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<"all" | "up" | "down">("all");
+  const [filter, setFilter] = useState<"all" | "buy" | "sell" | "wait">("all");
   const [selected, setSelected] = useState<Stock | null>(null);
 
   useEffect(() => {
@@ -335,69 +443,83 @@ export default function Index() {
       .catch(() => setError("Could not load today's data. Please refresh in a bit."));
   }, []);
 
-  const stocks = useMemo(() => data?.stocks ?? [], [data]);
-  const top5 = stocks.slice(0, 5);
+  const stocks = useMemo(
+    () => [...(data?.stocks ?? [])].sort(
+      (a, b) => (b.expected_change_pct ?? 0) - (a.expected_change_pct ?? 0)),
+    [data]);
+  const buyList = stocks.filter((s) => actionOf(s) === "BUY").slice(0, 5);
+  const sellList = stocks.filter((s) => actionOf(s) === "SELL").slice(-5).reverse();
   const shown = stocks.filter((s) => {
-    if (filter === "up" && s.prob_up < 52) return false;
-    if (filter === "down" && s.prob_up > 48) return false;
+    if (filter !== "all" && actionOf(s) !== filter.toUpperCase()) return false;
     const q = query.trim().toLowerCase();
     return !q || s.symbol.toLowerCase().includes(q) || s.name.toLowerCase().includes(q);
   });
 
   if (error) return <Shell><p className="py-24 text-center text-zinc-300">{error}</p></Shell>;
-  if (!data) return <Shell><p className="py-24 text-center text-zinc-400">Loading today's chances…</p></Shell>;
+  if (!data) return <Shell><p className="py-24 text-center text-zinc-400">Loading today's stocks…</p></Shell>;
 
   const paper = data.paper;
   const accuracy = data.model.walk_forward?.accuracy_pct;
+  const mae = data.model.expected_change?.mae_pct;
+  const dayLabel = data.prediction_day_label ?? "today";
+  const dayTitle = dayLabel === "today" ? "today" : "next trading day";
 
   return (
     <Shell>
       <header className="pb-10 pt-12 text-center">
         <h1 className="text-5xl font-bold tracking-tight">Stock Pulse</h1>
         <p className="mx-auto mt-4 max-w-xl text-lg text-zinc-400">
-          AI checks 50 big Indian stocks every morning and tells you which
-          look likely to go up today.
+          Which stocks look good to buy or sell {dayTitle} — and how much
+          their price is expected to change, in %.
         </p>
         <div className="mt-5 flex flex-wrap items-center justify-center gap-3 text-sm text-zinc-500">
           <span className={`rounded-full px-3 py-1 font-medium ${marketOpenNow() ? "bg-emerald-500/15 text-emerald-300" : "bg-zinc-800 text-zinc-400"}`}>
             {marketOpenNow() ? "● Market open" : "○ Market closed"}
           </span>
+          <span>{data.today_label ?? ""}</span>
           <span>Updated {data.generated_at}</span>
         </div>
+        <p className="mt-3 text-sm text-zinc-600">
+          Prices refresh every 30 minutes in market hours. The expected
+          change is the morning view, based on yesterday's close.
+        </p>
       </header>
 
       <section>
-        <h2 className="text-2xl font-semibold">Today's best chances</h2>
+        <h2 className="text-2xl font-semibold">Good to buy {dayTitle}</h2>
         <p className="mt-1 text-zinc-500">
-          The 5 stocks the model likes most for the next trading day. Tap one to see more.
+          Expected to rise the most {dayTitle}. Tap a stock to see more.
         </p>
-        <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {top5.map((s) => (
-            <button key={s.symbol} onClick={() => setSelected(s)}
-              className="rounded-3xl bg-zinc-900 p-6 text-left ring-1 ring-zinc-800 transition hover:ring-emerald-500/50">
-              <div className="flex items-start justify-between">
-                <div>
-                  <div className="text-xl font-bold">{s.symbol}</div>
-                  <div className="text-sm text-zinc-500">{s.name}</div>
-                </div>
-                <div className="text-right">
-                  <div className="text-4xl font-bold text-emerald-400">{s.prob_up.toFixed(0)}%</div>
-                  <div className="text-xs text-zinc-500">chance up</div>
-                </div>
-              </div>
-              <div className="mt-4"><ChanceBar prob={s.prob_up} /></div>
-              <p className="mt-4 text-[15px] leading-relaxed text-zinc-300">
-                {s.plain_reason ?? "A mix of chart signals."}
-              </p>
-              <p className="mt-3 text-sm text-zinc-500">
-                {inr(s.price)}{" "}
-                <span className={s.day_change_pct >= 0 ? "text-emerald-400" : "text-red-400"}>
-                  {signedPct(s.day_change_pct)} today
-                </span>
-              </p>
-            </button>
-          ))}
-        </div>
+        {buyList.length > 0 ? (
+          <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {buyList.map((s) => (
+              <ActionCard key={s.symbol} stock={s} dayLabel={dayLabel} onSelect={setSelected} />
+            ))}
+          </div>
+        ) : (
+          <p className="mt-6 rounded-3xl bg-zinc-900 p-6 text-zinc-300 ring-1 ring-zinc-800">
+            No strong buy signals {dayTitle} — waiting is fine.
+          </p>
+        )}
+      </section>
+
+      <section className="mt-14">
+        <h2 className="text-2xl font-semibold">Better to sell / avoid {dayTitle}</h2>
+        <p className="mt-1 text-zinc-500">
+          Expected to fall, or stay flat while others rise. If you hold
+          these, consider selling; if not, avoid buying {dayTitle}.
+        </p>
+        {sellList.length > 0 ? (
+          <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {sellList.map((s) => (
+              <ActionCard key={s.symbol} stock={s} dayLabel={dayLabel} onSelect={setSelected} />
+            ))}
+          </div>
+        ) : (
+          <p className="mt-6 rounded-3xl bg-zinc-900 p-6 text-zinc-300 ring-1 ring-zinc-800">
+            No strong sell signals {dayTitle}.
+          </p>
+        )}
       </section>
 
       {paper && (
@@ -484,7 +606,7 @@ export default function Index() {
             className="w-full rounded-2xl bg-zinc-900 py-4 pl-12 pr-4 text-lg outline-none ring-1 ring-zinc-800 placeholder:text-zinc-600 focus:ring-emerald-500/60" />
         </div>
         <div className="mt-4 flex gap-2">
-          {([["all", "All"], ["up", "Likely up"], ["down", "Likely down"]] as const).map(([k, label]) => (
+          {([["all", "All"], ["buy", "Good to buy"], ["sell", "Sell / avoid"], ["wait", "Wait"]] as const).map(([k, label]) => (
             <button key={k} onClick={() => setFilter(k)}
               className={`rounded-full px-4 py-2 text-sm font-medium ${filter === k ? "bg-zinc-100 text-zinc-900" : "bg-zinc-900 text-zinc-400 ring-1 ring-zinc-800"}`}>
               {label}
@@ -492,7 +614,14 @@ export default function Index() {
           ))}
         </div>
 
-        <ul className="mt-4 divide-y divide-zinc-900">
+        <div className="mt-6 flex items-center gap-4 px-1 text-xs uppercase tracking-wide text-zinc-600">
+          <div className="min-w-0 flex-1">Stock</div>
+          <div className="hidden w-16 sm:block" />
+          <div className="w-24 text-right">Expected {dayTitle}</div>
+          <div className="hidden w-20 text-right sm:block">Already today</div>
+          <div className="w-28 text-right">Action</div>
+        </div>
+        <ul className="divide-y divide-zinc-900">
           {shown.map((s) => (
             <li key={s.symbol}>
               <button onClick={() => setSelected(s)}
@@ -501,12 +630,18 @@ export default function Index() {
                   <div className="font-semibold">{s.symbol}</div>
                   <div className="truncate text-sm text-zinc-500">{s.name} · {inr(s.price)}</div>
                 </div>
-                <Sparkline values={s.sparkline} />
-                <div className="w-20 text-right">
-                  <div className={`text-xl font-bold ${s.prob_up >= 52 ? "text-emerald-400" : s.prob_up <= 48 ? "text-red-400" : "text-zinc-300"}`}>
-                    {s.prob_up.toFixed(0)}%
+                <span className="hidden sm:block"><Sparkline values={s.sparkline} /></span>
+                <div className="w-24 text-right">
+                  <div className={`text-xl font-bold ${(s.expected_change_pct ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}`}>
+                    {expectedPct(s.expected_change_pct)}
                   </div>
-                  <div className="text-xs text-zinc-500">chance up</div>
+                  <div className="text-xs text-zinc-500">{s.prob_up.toFixed(0)}% chance up</div>
+                </div>
+                <div className={`hidden w-20 text-right font-medium sm:block ${s.already_moved_pct == null ? "text-zinc-600" : s.already_moved_pct >= 0 ? "text-emerald-400" : "text-red-400"}`}>
+                  {s.already_moved_pct == null ? "—" : signedPct(s.already_moved_pct)}
+                </div>
+                <div className="w-28 text-right">
+                  <ActionBadge action={actionOf(s)} />
                 </div>
               </button>
             </li>
@@ -518,22 +653,39 @@ export default function Index() {
       </section>
 
       <footer className="mt-16 pb-16">
-        <p className="text-center text-zinc-500">
-          {accuracy != null && (
-            <>In backtests the model was right {accuracy.toFixed(1)}% of the time — a small edge, not magic. </>
-          )}
-          Not financial advice.
+        <p className="mx-auto max-w-2xl text-center leading-relaxed text-zinc-500">
+          Expected changes are estimates, not promises
+          {mae != null && <> — in backtests they were usually off by about ±{mae.toFixed(1)}%</>}
+          {accuracy != null && <>, and the up/down call was right {accuracy.toFixed(1)}% of the time</>}.
+          A small edge, not magic. Not financial advice.
         </p>
         <details className="mx-auto mt-8 max-w-2xl rounded-2xl bg-zinc-900 p-5 ring-1 ring-zinc-800">
           <summary className="cursor-pointer font-medium text-zinc-300">Advanced details</summary>
           <div className="mt-4 space-y-3 text-sm leading-relaxed text-zinc-400">
             <p>
-              Model {data.model.version ?? ""}: logistic regression trained on{" "}
+              Model {data.model.version ?? ""}: logistic regression (chance
+              up) + ridge regression (expected % change) trained on{" "}
               {data.model.trained_on_rows?.toLocaleString("en-IN")} stock-days,
               watching {data.model.feature_count} chart signals (candlestick
               patterns, trend, momentum, volume, strength vs NIFTY). It scores
-              its own predictions every day and retrains.
+              its own predictions every day and retrains. Expected changes
+              look small because they are honest: even the model's favourite
+              stock is usually only expected to move about +0.1% more than
+              an average day.
             </p>
+            {data.model.expected_change?.rule && (
+              <p>Buy / sell rule: {data.model.expected_change.rule}</p>
+            )}
+            {mae != null && (
+              <p>
+                Expected-change backtest (last year, unseen): average miss
+                ±{mae.toFixed(2)}%
+                {data.model.expected_change?.naive_mae_pct != null && (
+                  <> vs ±{data.model.expected_change.naive_mae_pct.toFixed(2)}%
+                  for always predicting 0%</>
+                )}.
+              </p>
+            )}
             {data.model.live && data.model.live.scored > 0 && (
               <p>
                 Live track record so far: right {data.model.live.overall_pct}% of{" "}
@@ -552,7 +704,9 @@ export default function Index() {
         </details>
       </footer>
 
-      {selected && <Detail stock={selected} onClose={() => setSelected(null)} />}
+      {selected && (
+        <Detail stock={selected} dayLabel={dayLabel} onClose={() => setSelected(null)} />
+      )}
     </Shell>
   );
 }
